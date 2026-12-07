@@ -1,0 +1,155 @@
+"""ES textbook pattern scanner. Rules are our intraday adaptation, not published win rates.
+All bars are [open timestamp, open, high, low, close, volume or None].
+"""
+from statistics import mean, median
+from math import isfinite
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+CANDLE='https://chartschool.stockcharts.com/table-of-contents/chart-analysis/candlestick-charts/introduction-to-candlesticks'
+CHART='https://chartschool.stockcharts.com/table-of-contents/chart-analysis/chart-patterns'
+FLAG=CHART+'/flag-pennant'
+ET=ZoneInfo('America/New_York')
+def clip(x): return max(0., min(1., x))
+def near(a,b,tol): return clip(1-abs(a-b)/max(tol,.25))
+def regular_open(now):
+    d=datetime.fromtimestamp(now,ET); m=d.hour*60+d.minute; w=d.weekday()
+    return (w==6 and m>=1080) or (w<4 and (m<1020 or m>=1080)) or (w==4 and m<1020)
+def continuous(b,step):
+    return all(y[0]-x[0]==step for x,y in zip(b,b[1:]))
+def aggregate(rows,now):
+    groups={}
+    for b in rows:
+        if b[0]+60<=now: groups.setdefault(b[0]//300*300,[]).append(b)
+    out=[]
+    for t,g in sorted(groups.items()):
+        if len(g)!=5 or [x[0] for x in g]!=list(range(t,t+300,60)): continue
+        out.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4],sum(x[5] for x in g) if all(x[5] is not None for x in g) else None])
+    return out
+def oriented(b,s):
+    return [b[0],s*b[1],b[2] if s==1 else -b[3],b[3] if s==1 else -b[2],s*b[4],b[5]]
+def template(name,side):
+    # Original schematic, not a reproduction of a published figure.
+    if 'engulfing' in name.lower(): points=[6,5,4,3,5.2,6.4]
+    elif name in ('Hammer','Shooting star'): points=[7,6,5,3.5,5.1,6]
+    elif 'double' in name.lower(): points=[7,5,2,5,2.1,4,5.7,6.5]
+    elif 'flag' in name.lower(): points=[1,3,6,5.8,5.2,5.3,4.7,6.3,7]
+    elif 'triangle' in name.lower(): points=[2,6,3,6,4,6,5,6.6,7.4]
+    elif 'Failed' in name: points=[6,4,3,4,2.2,3.8,5,6]
+    else: points=[2,5,3,5,4,5,6.2,6.6]
+    if side==-1: points=[10-x for x in points]
+    return points
+def sample_candles(name,side):
+    if 'engulfing' in name.lower(): a=[[7,7.2,5.8,6],[6,6.2,4.8,5],[4.8,6.5,4.6,6.3]]
+    elif name in ('Hammer','Shooting star'): a=[[7,7.2,5.8,6],[6,6.1,4.8,5],[5,5.35,3.1,5.25]]
+    else: return None
+    return a if side==1 else [[10-o,10-l,10-h,10-c] for o,h,l,c in a]
+def evaluate(bars):
+    if len(bars)<24 or not continuous(bars[-24:],300): return []
+    raw=bars[-30:]; a=max(.25,median(x[2]-x[3] for x in raw[-20:-1])); out=[]
+    def add(name,s,features,start,level,confirmed,source,scenario):
+        if any(w<=0 for _,w,_ in features): return
+        match=round(100*sum(w*clip(v) for _,w,v in features)/sum(w for _,w,v in features))
+        if match<55:return
+        out.append(dict(name=name,side='UP' if s==1 else 'DOWN',match=match,
+            confirmed=bool(confirmed),start=raw[start][0],end=raw[-1][0]+300,
+            level=round(s*level,2),features=[dict(label=k,match=round(100*clip(v)),weight=w) for k,w,v in features],
+            source=source,scenario=scenario,template=template(name,s),example_candles=sample_candles(name,s),
+            probability=None))
+    for s in (1,-1):
+        b=[oriented(x,s) for x in raw]; t=b[-1]; p=b[-2]
+        o,h,l,c=t[1:5]; po,ph,pl,pc=p[1:5]
+        spread=max(.25,h-l); body=abs(c-o); lower=min(o,c)-l; upper=h-max(o,c)
+        fall=clip((b[-7][4]-pc)/(2*a)); support=min(x[3] for x in b[-20:-2])
+        proximity=near(l,support,2*a)
+        if pc<po and c>o and o<=pc+.25 and c>=po-.25:
+            add('Bullish engulfing' if s==1 else 'Bearish engulfing',s,
+                [('Body coverage',45,clip(body/max(.25,po-pc))),('Prior directional move',30,fall),('Near key level',25,proximity)],
+                -2,h,False,CANDLE,'Reversal from the recent decline' if s==1 else 'Reversal from the recent advance')
+        if body<=spread*.4 and lower>=2*max(body,.125) and upper<=spread*.2:
+            add('Hammer' if s==1 else 'Shooting star',s,
+                [('Long rejection wick',35,clip(lower/spread/.65)),('Small opposite wick',20,clip(1-upper/spread/.25)),('Prior directional move',25,fall),('Near key level',20,proximity)],
+                -1,h,False,CANDLE,'Rejection of support' if s==1 else 'Rejection of resistance')
+        # Pivot pairs: both extrema known by the current completed bar.
+        piv=[i for i in range(max(2,len(b)-23),len(b)-2) if b[i][3]<=min(b[j][3] for j in (i-2,i-1,i+1,i+2)) and b[i][3]<b[i-1][3]]
+        for j in reversed(piv):
+            pairs=[i for i in piv if 3<=j-i<=14]
+            if not pairs or len(b)-1-j>7: continue
+            i=min(pairs,key=lambda k:abs(b[k][3]-b[j][3]))
+            left,right=b[i][3],b[j][3]; neck=max(x[2] for x in b[i+1:j])
+            depth=neck-max(left,right)
+            if abs(left-right)>a or depth<.75*a or min(x[3] for x in b[j+1:])<min(left,right)-.5*a:continue
+            context=clip((b[max(0,i-4)][4]-left)/(2*a))
+            add('Double bottom' if s==1 else 'Double top',s,
+                [('Matching extrema',35,near(left,right,1.5*a)),('Intervening swing',30,clip(depth/(2*a))),('Prior directional move',20,context),('Neckline recovery',15,clip((c-max(left,right))/max(depth,.25)))],
+                i,neck,c>=neck+.25,CHART+'/double-bottom-reversal' if s==1 else CHART+'/double-top-reversal','Neckline break after two level tests')
+            break
+        # Flag: impulse followed by compact countertrend consolidation.
+        pole=b[-13:-6]; flag=b[-6:-1]; move=pole[-1][4]-pole[0][4]
+        fh=max(x[2] for x in flag); fl=min(x[3] for x in flag); retr=pole[-1][4]-fl
+        if move>=2.5*a and 0<=retr<=.65*move and fh-fl<=.75*move and flag[-1][4]<=flag[0][4]+.25*a and c>=fl:
+            add('Bull flag' if s==1 else 'Bear flag',s,
+                [('Impulse',35,clip(move/(4*a))),('Compact pullback',30,clip(1-(fh-fl)/move)),('Countertrend consolidation',20,clip((flag[0][4]-flag[-1][4])/a+.4)),('Breakout proximity',15,near(c,fh,2*a))],
+                -13,fh,c>=fh+.25,FLAG,'Continuation through flag boundary')
+        # Triangle: flat ceiling and ascending swing lows (mirrored for bearish).
+        seg=b[-13:-1]; first=seg[:4]; middle=seg[4:8]; last=seg[8:]
+        highs=[max(x[2] for x in g) for g in (first,middle,last)]
+        lows=[min(x[3] for x in g) for g in (first,middle,last)]
+        cap=max(highs); flat=max(highs)-min(highs); rise=lows[-1]-lows[0]
+        if flat<=.75*a and rise>=.75*a and lows[0]<lows[1]<lows[2] and c>=lows[-1]:
+            add('Ascending triangle' if s==1 else 'Descending triangle',s,
+                [('Flat boundary',35,clip(1-flat/a)),('Progressive swing lows/highs',35,clip(rise/(2*a))),('Compression',20,clip(rise/max(cap-lows[0],.25))),('Boundary proximity',10,near(c,cap,2*a))],
+                -13,cap,c>=cap+.25,CHART+('/ascending-triangle' if s==1 else '/descending-triangle'),'Continuation through compressed boundary')
+        # Horizontal level from prior bars, with at least two separated tests.
+        prior=b[-23:-2]; ceiling=max(x[2] for x in prior); floor=min(x[3] for x in prior)
+        tests=[i for i,x in enumerate(prior) if ceiling-x[2]<=.5*a]
+        if tests and tests[-1]-tests[0]>=3 and c>ceiling+.25 and pc<=ceiling+.25:
+            add('Resistance breakout' if s==1 else 'Support breakdown',s,
+                [('Repeated level tests',35,clip(len(tests)/3)),('Directional body',35,clip((c-o)/a)),('Close beyond boundary',30,clip((c-ceiling)/a))],
+                -23,ceiling,True,CHART,'Acceptance beyond the prior boundary')
+        tests=[i for i,x in enumerate(prior) if x[3]-floor<=.5*a]
+        sweep=min(l,pl)
+        if tests and tests[-1]-tests[0]>=3 and sweep<floor-.25 and c>floor+.25 and c>o:
+            add('Failed breakdown' if s==1 else 'Failed breakout',s,
+                [('Established boundary',30,clip(len(tests)/3)),('Recovery inside range',35,clip((c-floor)/a)),('Rejection from extreme',35,clip((c-sweep)/(1.5*a)))],
+                -23,floor,True,CHART,'Failed level break followed by rejection')
+    return sorted(out,key=lambda x:(x['match'],x['confirmed']),reverse=True)
+def scan(rows,now):
+    b=aggregate(rows,now); latest=rows[-1]; age=max(0,int(now-latest[0]-60))
+    result=dict(version='playbook-v1',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
+        market_open=regular_open(now),feed='Yahoo ES=F; delay not guaranteed',news='Not connected — check economic calendar',
+        bars=b[-48:],one_minute=rows[-30:],patterns=[],probability_status='Uncalibrated; match is not a win probability')
+    if not b or len(b)<24 or not continuous(b[-24:],300):
+        result['status']='Waiting for 24 continuous completed five-minute candles';return result
+    patterns=evaluate(b); last=b[-1]; recent=[x for x in rows if x[0]>=last[0]+300]
+    baseline=[x[5] for x in b[-21:-1] if x[5] is not None and x[5]>0]
+    rv=round(last[5]/median(baseline),2) if last[5] is not None and len(baseline)>=10 else None
+    for p in patterns:
+        s=1 if p['side']=='UP' else -1; level=p['level']
+        # A confirmed five-minute pattern remains a candidate; a one-minute close can confirm a developing setup.
+        fresh=bool(recent and continuous([rows[rows.index(recent[0])-1]]+recent,60) and s*(recent[-1][4]-level)>=.25)
+        p['one_minute_confirmation']=fresh
+        p['volume_ratio']=rv
+        p['volume_note']='Unavailable' if rv is None else 'Above recent median' if rv>=1.25 else 'Not elevated'
+        p['state']='Confirmed on 5m' if p['confirmed'] else '1m confirmation' if fresh else 'Developing — wait for confirmation'
+        p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
+        p['observation_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=20*60 and result['market_open'])
+    result['patterns']=patterns[:5]
+    # Compare against earlier five-minute bar-close matches, with non-overlapping outcomes.
+    # This is a small descriptive sample, not independent validation or a trading win rate.
+    if patterns:
+        historical={}
+        for i in range(24,len(b)-2):
+            if b[i+1][0]-b[i][0]!=300: continue
+            for old in evaluate(b[max(0,i-29):i+1]):
+                if old['match']<80 or not old['confirmed']: continue
+                side=1 if old['side']=='UP' else -1
+                historical.setdefault(old['name'],[]).append(int((b[i+1][4]-b[i][4])*side>0))
+        for p in result['patterns']:
+            sample=historical.get(p['name'],[])
+            p['historical_sample']=len(sample)
+            p['historical_hits']=sum(sample)
+            p['historical_direction_rate']=round(100*sum(sample)/len(sample)) if len(sample)>=20 else None
+    result['status']='Pattern match found' if patterns else 'No recognizable pattern above 55% match'
+    result['support']=min(x[3] for x in b[-21:-1]);result['resistance']=max(x[2] for x in b[-21:-1])
+    return result

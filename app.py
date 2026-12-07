@@ -1,425 +1,81 @@
-import time, json, urllib.request, statistics, math
+import time, json, urllib.request, math, re
 from pathlib import Path
 from io import BytesIO
 from functools import lru_cache
-from PIL import Image
-from flask import Flask,jsonify,Response
-app=Flask(__name__)
-# Analysis v2: completed one-minute candles, explicitly heuristic.
-def clamp(x): return max(0,min(1,x))
-def tick(x): return round(x*4)/4
-MAX_TRADE_RISK=200
-MIN_REWARD_RISK=1.5
-PREFERRED_REWARD_RISK=2.0
-def trade_risk_blocks(entry,stop,target,side):
- if side not in (1,-1) or entry is None or stop is None or target is None:
-  return ['No complete directional setup']
- if not all(math.isfinite(v) for v in (entry,stop,target)):
-  return ['Invalid trade levels']
- risk=(entry-stop)*side*50
- reward=(target-entry)*side*50
- blocks=[]
- if risk<=0: blocks.append('Invalid structural stop')
- elif risk>MAX_TRADE_RISK: blocks.append(f'Risk USD {risk:.2f} exceeds USD {MAX_TRADE_RISK} maximum')
- if reward<=0: blocks.append('Target is not in trade direction')
- elif risk>0 and reward<MIN_REWARD_RISK*risk:
-  blocks.append(f'Reward/risk {reward/risk:.2f} below {MIN_REWARD_RISK}:1 minimum')
- return blocks
-def entry_room(price,side,support,resistance,atr,stop):
- # Displayed rolling/range boundary is the first obstacle; do not assume a breakout.
- level=resistance if side==1 else support if side==-1 else None
- if level is None: return dict(level=None,room=None,required=None,block=None)
- name='resistance' if side==1 else 'support'
- room=max(0,(level-price)*side)
- buffer=max(.5,atr*.5)
- risk=(price-stop)*side if stop is not None else 0
- required=max(buffer,MIN_REWARD_RISK*max(0,risk))
- block=None
- if room<=buffer: block=f'At or near {name} — wait for breakout and retest'
- elif room<required: block=f'Insufficient room to {name} for minimum reward/risk'
- return dict(level=level,name=name,room=round(room,2),required=round(required,2),block=block)
-def entry_status(d):
- # Single source of truth for dashboard and notification wording.
- ctx=d.get('entry_context') or {}
- age=d.get('age',99)
- if age>20: return 'WAIT — STALE DATA'
- if age>2: return 'WAIT — DELAYED DATA'
- if d.get('hard_risk'): return 'WAIT — RISK WARNING'
- if ctx.get('block'):
-  return 'WAIT — AT/NEAR '+ctx['name'].upper() if ctx['block'].startswith('At or near') else 'WAIT — INSUFFICIENT ROOM'
- if d.get('setup',{}).get('valid'): return 'CANDIDATE — CONFIRM LIVE'
- if d.get('bias')=='NEUTRAL': return 'WAIT — NO CLEAR BIAS'
- return 'WAIT — SETUP NOT QUALIFIED'
-def efficiency(closes):
- travel=sum(abs(b-a) for a,b in zip(closes,closes[1:]))
- return abs(closes[-1]-closes[0])/max(travel,.25)
-def direction(closes,atr):
- change=closes[-1]-closes[0]
- return 1 if change>atr else -1 if change < -atr else 0
-# Range detection uses an established 45-bar corridor, excluding the last 3 bars.
-# Separate boundary visits, low drift and sufficient width distinguish a range from chop.
-def range_context(a,atr,ratio,shock):
- if shock or not .45<=ratio<2: return None
- ref=a[-48:-3]
- lo=min(b[3] for b in ref); hi=max(b[2] for b in ref); width=hi-lo
- if width<max(4,3*atr): return None
- mid=(lo+hi)/2
- band=max(.5,min(width*.16,atr*.8))
- closes=[b[1] for b in ref]
- eff=efficiency(closes)
- drift=abs(statistics.mean(closes[-15:])-statistics.mean(closes[:15]))/width
- if eff>.38 or drift>.30: return None
- def visits(edge,side):
-  count=0; last=-99; armed=True
-  for i,b in enumerate(ref):
-   if (b[1]-edge)*side>=width*.24: armed=True
-   extreme=b[3] if side==1 else b[2]
-   if armed and i-last>=5 and (extreme-edge)*side<=band:
-    count+=1; last=i; armed=False
-  return count
- lower=visits(lo,1); upper=visits(hi,-1)
- if min(lower,upper)<2: return None
- quality=clamp(.45*(1-drift)+.30*(1-eff)+.25*min(min(lower,upper)/3,1))
- p=a[-1][1]; pos=(p-lo)/width; buffer=max(.25,atr*.35)
- zone='MIDDLE'; sign=0; confirmed=False
- if not lo<=p<=hi or any(b[1]<lo-.25 or b[1]>hi+.25 for b in a[-3:]):
-  zone='BREAKOUT RISK'; quality*=.35
- elif p-lo<=min(width*.24,atr*1.5):
-  zone='SUPPORT'
-  confirmed=(min(b[3] for b in a[-3:])<=lo+band and min(b[3] for b in a[-3:])>=lo-buffer and p>=lo+max(.5,atr*.5) and p>a[-2][1]>a[-3][1])
-  if confirmed: sign=1
- elif hi-p<=min(width*.24,atr*1.5):
-  zone='RESISTANCE'
-  confirmed=(max(b[2] for b in a[-3:])>=hi-band and max(b[2] for b in a[-3:])<=hi+buffer and p<=hi-max(.5,atr*.5) and p<a[-2][1]<a[-3][1])
-  if confirmed: sign=-1
- entry=stop=target=risk=rr=None
- if sign:
-  entry=tick(p)
-  stop=math.floor((lo-buffer)*4)/4 if sign==1 else math.ceil((hi+buffer)*4)/4
-  target=tick(min(mid,entry+3*atr) if sign==1 else max(mid,entry-3*atr))
-  risk=round(abs(entry-stop)*50,2)
-  rr=round(max(0,(target-entry)*sign)/max(abs(entry-stop),.25),2)
- # Watch plans are hypothetical edge-rejection scenarios, never current entry signals.
- plans=[]
- if zone!='BREAKOUT RISK':
-  for side,edge in ((1,lo),(-1,hi)):
-   en=tick(edge+side*.25)
-   st=math.floor((lo-buffer)*4)/4 if side==1 else math.ceil((hi+buffer)*4)/4
-   ta=tick(min(mid,en+3*atr) if side==1 else max(mid,en-3*atr))
-   rk=round(abs(en-st)*50,2)
-   reward=round((ta-en)*side*50,2)
-   r=round(reward/max(rk,12.5),2)
-   if not trade_risk_blocks(en,st,ta,side):
-    plans.append(dict(side='LONG' if side==1 else 'SHORT',entry=en,stop=st,target=ta,risk=rk,rr=r,condition='Wait for a fresh rejection at support' if side==1 else 'Wait for a fresh rejection at resistance'))
- return dict(plans=plans,low=lo,high=hi,midpoint=tick(mid),width=round(width,2),position=round(pos,3),lower_tests=lower,upper_tests=upper,zone=zone,confirmed=confirmed,quality=quality,sign=sign,entry=entry,stop=stop,target=target,risk=risk,rr=rr)
-def watch_plans(a,atr,rg,regime,age):
- if age>20: return []
- lo=rg['low'] if rg else min(b[3] for b in a[-33:-3])
- hi=rg['high'] if rg else max(b[2] for b in a[-33:-3])
- mid=(lo+hi)/2
- buffer=max(.25,atr*.35)
- stable=regime=='STABLE RANGE'
- plans=[]
- for side in (1,-1):
-  if stable:
-   edge=lo if side==1 else hi
-   en=tick(edge+side*.25)
-   st=math.floor((lo-buffer)*4)/4 if side==1 else math.ceil((hi+buffer)*4)/4
-   ta=tick(min(mid,en+3*atr) if side==1 else max(mid,en-3*atr))
-   condition='Fresh support rejection' if side==1 else 'Fresh resistance rejection'
-   kind='Range rejection'
-  else:
-   edge=hi if side==1 else lo
-   en=tick(edge+side*.25)
-   st=math.floor((edge-buffer)*4)/4 if side==1 else math.ceil((edge+buffer)*4)/4
-   ta=tick(en+side*3*atr)
-   condition='Fresh close above resistance, then successful retest' if side==1 else 'Fresh close below support, then successful retest'
-   kind='Breakout retest'
-  rk=round(abs(en-st)*50,2)
-  reward=round((ta-en)*side*50,2)
-  rr=round(reward/max(rk,12.5),2)
-  blocks=[]
-  if regime in ('VOLATILITY SHOCK','CHOP','MIXED / UNCONFIRMED','RANGE BREAK / WAIT'): blocks.append('Unfavorable or unconfirmed regime')
-  blocks.extend(trade_risk_blocks(en,st,ta,side))
-  if age>2: blocks.append('Delayed data')
-  plans.append(dict(side='LONG' if side==1 else 'SHORT',kind=kind,entry=en,stop=st,target=ta,risk=rk,reward=reward,rr=rr,condition=condition,blocks=blocks))
- return plans
-# Experimental 3-5 minute hypothesis, deliberately separate from tradability.
-# All features use completed bars through t. No future observations in prediction.
-def short_forecast(rows):
- a=rows[-30:]
- if len(a)<30 or any(y[0]-x[0]!=60 for x,y in zip(a,a[1:])): return None
- c=[b[1] for b in a]; p=c[-1]
- atr=max(.25,statistics.mean(b[2]-b[3] for b in a[-12:]))
- def signed(x): return max(-1,min(1,x))
- # Recent momentum dominates; longer context only modifies it.
- mom=sum(w*signed((p-c[-n-1])/(atr*1.5)) for n,w in ((1,.20),(3,.35),(5,.30),(10,.15)))
- r=a[-3:]; q=a[-6:-3]
- structure=.5*((max(b[2] for b in r)>max(b[2] for b in q))-(max(b[2] for b in r)<max(b[2] for b in q)))+.5*((min(b[3] for b in r)>min(b[3] for b in q))-(min(b[3] for b in r)<min(b[3] for b in q)))
- lo=min(b[3] for b in a[-23:-3]); hi=max(b[2] for b in a[-23:-3])
- width=max(.25,hi-lo); pos=(p-lo)/width
- loc=statistics.mean(signed((2*b[1]-b[2]-b[3])/max(.25,b[2]-b[3])) for b in r)
- context=signed((p-c[-16])/(3*atr))
- evidence=.55*mom+.22*structure+.15*loc+.08*context
- side=1 if evidence>0 else -1 if evidence<0 else 0
- strength=round(100*abs(evidence))
- # A good move has enough size to matter, not simply a one-tick correct direction.
- threshold=math.ceil(max(2,1.5*atr)*4)/4
- adverse=math.floor(threshold*2)/4
- reasons=[]
- if strength<60: reasons.append('Weak or conflicting short-term evidence')
- if side*mom<.45: reasons.append('Recent momentum not aligned')
- if side*structure<0: reasons.append('Price structure opposes momentum')
- if side and (p-c[-6])*side>3*atr: reasons.append('Move already extended')
- if side and (p-statistics.mean(c[-5:]))*side>2*atr: reasons.append('Recent acceleration may be exhausted')
- base=max(.25,statistics.median(b[2]-b[3] for b in a[:-5]))
- if max(b[2]-b[3] for b in r)>max(4*base,4): reasons.append('Volatility shock')
- # Do not forecast a continuation directly into nearby unbroken range boundaries.
- room=(hi-p) if side==1 else (p-lo)
- if 0<room<threshold and 0<=pos<=1: reasons.append('Nearby unbroken boundary limits projected move')
- direction='UP' if side==1 else 'DOWN' if side==-1 else 'NONE'
- return dict(direction=direction if not reasons else 'WAIT',candidate=direction,evidence=strength,threshold=threshold,adverse_limit=adverse,reasons=reasons,bar_time=a[-1][0]+60,reference=p,horizon_minutes=[3,5],method='experimental momentum and structure v1')
-def forecast_replay(rows):
- # Walk-forward replay on the most recent 240 eligible regular-session bars.
- # Future candles are used only for scoring, never in short_forecast.
- eligible=[]
- for i in range(len(rows)-6,28,-1):
-  stamp=datetime.fromtimestamp(rows[i][0]+60,ZoneInfo('America/New_York'))
-  minute=stamp.hour*60+stamp.minute
-  if stamp.weekday()>=5 or not 570<=minute<=955: continue
-  if any(rows[j+1][0]-rows[j][0]!=60 for j in range(i,i+5)): continue
-  pred=short_forecast(rows[max(0,i-29):i+1])
-  if pred is None: continue
-  eligible.append((i,pred))
-  if len(eligible)>=240: break
- results={str(h):dict(predictions=0,directional_hits=0,good_moves=0) for h in (3,5)}
- for i,pred in eligible:
-  if pred['direction']=='WAIT': continue
-  side=1 if pred['direction']=='UP' else -1
-  p=rows[i][1]
-  for h in (3,5):
-   z=results[str(h)]; future=rows[i+1:i+h+1]
-   net=(future[-1][1]-p)*side
-   mae=max(0,max(p-b[3] if side==1 else b[2]-p for b in future))
-   z['predictions']+=1
-   z['directional_hits']+=int(net>0)
-   z['good_moves']+=int(net>=pred['threshold'] and mae<=pred['adverse_limit'])
- return dict(eligible=len(eligible),results=results,mode='historical bar-close replay; not out-of-sample or live accuracy')
-def short_pressure(a,atr,sign,rg):
- c=[b[1] for b in a]
- moves=[c[-1]-c[-n-1] for n in (3,5,10)]
- pressure=sum(w*max(-1,min(1,m/(atr*1.5))) for w,m in zip((.45,.35,.20),moves))
- recent=a[-3:]; prior=a[-6:-3]
- lower_high=max(b[2] for b in recent)<max(b[2] for b in prior)-.25
- higher_low=min(b[3] for b in recent)>min(b[3] for b in prior)+.25
- falling_low=min(b[3] for b in recent)<min(b[3] for b in prior)-.25
- rising_high=max(b[2] for b in recent)>max(b[2] for b in prior)+.25
- down=pressure<=-.45 and (lower_high or falling_low)
- up=pressure>=.45 and (higher_low or rising_high)
- opposing=(sign==1 and down) or (sign==-1 and up)
- # Range compression toward the edge: repeated lower highs / higher lows
- # and persistent short-term pressure, even before a close outside.
- compression=False
- if rg:
-  pos=rg['position']
-  compression=(pos<=.30 and down and lower_high) or (pos>=.70 and up and higher_low)
- return dict(momentum=round(pressure,3),direction='DOWN' if down else 'UP' if up else 'MIXED',confidence=round(100*abs(pressure)),opposing=opposing,compression=compression)
-def analyze_raw(rows,now):
- a=rows[-60:]
- if len(a)<60 or a[-1][0]-a[0][0]>65*60: raise ValueError('Insufficient continuous bars')
- t,p,_,_,_=a[-1]
- age=max(0,int((now-(t+60))/60))
- c=[x[1] for x in a]
- ranges=[x[2]-x[3] for x in a]
- atr=max(.25,statistics.mean(ranges[-15:]))
- baseline=max(.25,statistics.median(ranges[:-15]))
- ratio=atr/baseline
- dirs=[direction(c[-n:],atr) for n in (5,15,30,60)]
- sign=dirs[1] if dirs[1]==dirs[2] else 0
- bias='LONG' if sign==1 else 'SHORT' if sign==-1 else 'NEUTRAL'
- labels=['UP' if x==1 else 'DOWN' if x==-1 else 'FLAT' for x in dirs]
- eff=efficiency(c[-30:])
- alignment=sum(w*clamp((c[-1]-c[-n])*sign/(2*atr)) for w,n in zip((.35,.30,.20,.15),(5,15,30,60))) if sign else 0
- support=min(x[3] for x in a[-30:]); resistance=max(x[2] for x in a[-30:])
- shock=ratio>=2 or max(ranges[-3:])>=max(4*baseline,4)
- regime='VOLATILITY SHOCK' if shock else 'CLEAN TREND' if eff>=.45 and alignment>=.75 else 'CHOP' if eff<.25 else 'MIXED / UNCONFIRMED'
- # Confirmed local pivots, excluding the current bar.
- lows=[a[i][3] for i in range(2,len(a)-2) if a[i][3]<=min(a[j][3] for j in (i-2,i-1,i+1,i+2))]
- highs=[a[i][2] for i in range(2,len(a)-2) if a[i][2]>=max(a[j][2] for j in (i-2,i-1,i+1,i+2))]
- entry=tick(p); stop=None; target=None; risk=None; rr=None
- if sign:
-  pivots=[x for x in (lows if sign==1 else highs) if (entry-x)*sign>=max(.5,atr*.5)]
-  if pivots:
-   pivot=max(pivots) if sign==1 else min(pivots)
-   stop=tick(pivot-sign*.25)
-   risk=round(abs(entry-stop)*50,2)
-   obstacles=[x for x in (highs if sign==1 else lows) if (x-entry)*sign>.25]
-   if obstacles:
-    barrier=min(obstacles) if sign==1 else max(obstacles)
-    target=tick(barrier-sign*.25)
-    rr=round((target-entry)*sign/max(abs(entry-stop),.25),2)
- # Session VWAP uses reported volume, not order book data.
- et=ZoneInfo('America/New_York')
- stamp=datetime.fromtimestamp(t,et)
- day=stamp.date()
- session=[x for x in rows if datetime.fromtimestamp(x[0],et).date()==day and 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<960]
- volume=sum(x[4] for x in session)
- vwap=sum((x[1]+x[2]+x[3])/3*x[4] for x in session)/volume if volume else None
- previous=[x for x in rows if datetime.fromtimestamp(x[0],et).date()<day and 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<960]
- prior_day=datetime.fromtimestamp(previous[-1][0],et).date() if previous else None
- prior=[x for x in previous if datetime.fromtimestamp(x[0],et).date()==prior_day] if prior_day else []
- # Don't label a partial session as the full prior day.
- prior_complete=len(prior)>=375
- opening=[x for x in session if 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<585]
- overnight=[x for x in rows if datetime.fromtimestamp(x[0],et).date()==day and datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<570]
- recentvol=statistics.mean(x[4] for x in a[-5:])
- basevol=statistics.mean(x[4] for x in a[:-5])
- participation=recentvol/basevol if basevol>0 else None
- ext=abs(p-statistics.mean(c[-15:]))/atr
- structure=clamp((eff-.15)/.55)
- volatility=clamp(1-abs(ratio-1)/1.5)
- room=clamp((rr or 0)/2)
- # No cross-market/news inputs: never award points for missing evidence.
- parts={'Trend':round(30*alignment),'Structure':round(25*structure),'Volatility':round(20*volatility),'Trade room':round(15*room),'Participation':round(10*clamp(participation or 0))}
- # Keep the original trend score intact, and use independent range criteria.
- strategy='TREND' if regime=='CLEAN TREND' else 'NONE'
- rg=range_context(a,atr,ratio,shock) if regime!='CLEAN TREND' else None
- if rg:
-  strategy='RANGE'
-  regime='RANGE BREAK / WAIT' if rg['zone']=='BREAKOUT RISK' else 'STABLE RANGE'
-  support,resistance=rg['low'],rg['high']
-  sign=rg['sign']; bias='LONG' if sign==1 else 'SHORT' if sign==-1 else 'NEUTRAL'
-  entry,stop,target,risk,rr=(rg[k] for k in ('entry','stop','target','risk','rr'))
-  parts={'Range stability':round(30*rg['quality']),'Structure':25 if rg['confirmed'] else 12 if rg['zone'] in ('SUPPORT','RESISTANCE') else 3,'Volatility':round(20*volatility),'Trade room':round(15*clamp((rr or 0)/2)),'Participation':round(10*clamp(participation or 0))}
- score=sum(parts.values())
- pressure=short_pressure(a,atr,sign,rg)
- hard_risk=shock or bool(rg and rg['zone']=='BREAKOUT RISK') or pressure['opposing'] or pressure['compression']
- reasons=[]
- if pressure['opposing']: reasons.append('Reversal warning — short-term momentum opposes bias')
- if pressure['compression']: reasons.append('Breakout pressure at range boundary')
- if hard_risk:
-  bias='NEUTRAL'
-  score=min(score,54)
- if age>2: reasons.append('Delayed feed — no live entry recommendation')
- if rg:
-  if rg['zone']=='BREAKOUT RISK': reasons.append('Range boundary breached — do not fade a breakout')
-  elif rg['zone']=='MIDDLE': reasons.append('Middle of range — wait for an edge')
-  elif not rg['confirmed']: reasons.append('At range edge — wait for rejection confirmation')
- else:
-  if not sign: reasons.append('5–60 min directions need stronger alignment')
-  if regime!='CLEAN TREND': reasons.append('No clean trend or confirmed stable range')
-  if ext>3: reasons.append('Price extended from short-term mean')
- if shock: reasons.append('Volatility shock')
- risk_blocks=trade_risk_blocks(entry,stop,target,sign)
- context=entry_room(p,sign,support,resistance,atr,stop)
- if context['block']: risk_blocks.append(context['block'])
- reasons.extend(risk_blocks)
- if score<70: reasons.append('Heuristic score below 70')
- # Delayed observations may describe a historical scenario; never alert as live.
- historical_ok=not any(r for r in reasons if not r.startswith('Delayed feed')) and age<=20
- valid=historical_ok and age<=2
- if age>20: reasons.append('Feed too stale even for recent scenarios')
- return dict(price=p,entry_context=context,age=age,bar_time=t+60,bias=bias,hard_risk=hard_risk,pressure=pressure,score=score if age<=20 else None,verdict='FAVORABLE CANDIDATE' if valid else 'DELAYED OBSERVATION' if historical_ok else 'WAIT',regime=regime,strategy=strategy,range_info=rg,watch_plans=watch_plans(a,atr,rg,regime,age),timeframes=dict(zip(['5m','15m','30m','60m'],labels)),components=parts,reasons=reasons,volatility=round(atr,2),volatility_ratio=round(ratio,2),efficiency=round(eff,2),support=support,resistance=resistance,vwap=round(vwap,2) if vwap is not None else None,prior_high=max(x[2] for x in prior) if prior_complete else None,prior_low=min(x[3] for x in prior) if prior_complete else None,opening_high=max(x[2] for x in opening) if len(opening)==15 else None,opening_low=min(x[3] for x in opening) if len(opening)==15 else None,setup=dict(entry=entry,stop=stop,target=target,risk=risk,rr=rr,valid=valid,historical=historical_ok,risk_blocks=risk_blocks,max_risk=MAX_TRADE_RISK,min_rr=MIN_REWARD_RISK,preferred_rr=PREFERRED_REWARD_RISK),news='Not integrated — check economic calendar',source='Yahoo ES=F continuous proxy; exact contract unverified')
-# Deterministic smoothing across completed candles, not refresh requests.
-# Fast risk-off: hard overrides immediately, normal decreases retain most of raw change.
-def analyze(rows,now):
- current=analyze_raw(rows,rows[-1][0]+60)
- raw=current['score']
- samples=[raw]
- for offset in (1,2):
-  if len(rows)<60+offset or rows[-1][0]-rows[-1-offset][0]!=60*offset: break
-  try: samples.append(analyze_raw(rows[:-offset],rows[-1-offset][0]+60)['score'])
-  except ValueError: break
- current['raw_score']=raw
- current['component_total']=sum(current['components'].values())
- prior=statistics.mean(samples[1:]) if len(samples)>1 else raw
- score=round(.70*raw+.30*prior) if raw<prior else round(.50*raw+.50*prior)
- if current['hard_risk']: score=min(raw,54)
- # A new high score needs at least two same-direction closed bars for candidate status.
- previous=None
- if len(samples)>1:
-  previous=analyze_raw(rows[:-1],rows[-2][0]+60)
- persistent=bool(previous and previous['bias']==current['bias'] and previous['strategy']==current['strategy'] and previous['score']>=65 and not previous['hard_risk'])
- if score<70 or raw<70 or not persistent:
-  current['setup']['valid']=False
-  current['setup']['historical']=False
-  current['verdict']='WAIT'
-  if score<70: current['reasons'].append('Smoothed score below 70')
-  if raw>=70 and not persistent: current['reasons'].append('Awaiting second completed bar with consistent conditions')
- current['score']=score
- current['direction_strength']=current['pressure']['confidence']
- current['score_samples']=samples
- age=max(0,int((now-current['bar_time'])/60))
- current['age']=age
- current['watch_plans']=watch_plans(rows[-60:],current['volatility'],current['range_info'],current['regime'],age)
- if age>2:
-  current['reasons'].insert(0,'Delayed feed — no live entry recommendation')
-  current['setup']['valid']=False
-  if current['setup']['historical']: current['verdict']='DELAYED OBSERVATION'
- if age>20:
-  current['score']=None
-  current['setup']['historical']=False
-  current['verdict']='WAIT'
-  current['reasons'].append('Feed too stale even for recent scenarios')
- return current
-# Freeze the analysis for a given completed bar within this server process.
-import copy
 from threading import Lock
-analysis_lock=Lock()
-last_snapshot=None
-def snapshot(rows,now):
- global last_snapshot
- stamp=rows[-1][0]+60
- with analysis_lock:
-  if last_snapshot is None or stamp>last_snapshot['bar_time']:
-   last_snapshot=analyze(rows,stamp)
-   last_snapshot['forecast']=short_forecast(rows)
-   last_snapshot['forecast_replay']=forecast_replay(rows)
-   d=last_snapshot
-   app.logger.warning('ANALYSIS_SNAPSHOT %s',json.dumps({k:d.get(k) for k in ('bar_time','price','score','raw_score','bias','regime','strategy','pressure','hard_risk','setup','reasons','forecast')},separators=(',',':')))
-  d=copy.deepcopy(last_snapshot)
- age=max(0,int((now-d['bar_time'])/60))
- d['age']=age
- if d.get('forecast'):
-  seconds=max(0,int(now-d['bar_time']))
-  d['forecast']['age_seconds']=seconds
-  d['forecast']['status']='HISTORICAL ONLY' if seconds>90 else 'EXPERIMENTAL / UNVALIDATED'
- if age>2:
-  d['reasons'].insert(0,'Delayed feed — no live entry recommendation')
-  d['setup']['valid']=False
-  d['verdict']='DELAYED OBSERVATION' if d['setup']['historical'] else 'WAIT'
-  for p in d['watch_plans']:
-   if 'Delayed data' not in p['blocks']: p['blocks'].append('Delayed data')
- if age>20:
-  d['score']=None; d['setup']['historical']=False; d['verdict']='WAIT'; d['watch_plans']=[]; d['forecast']=None
-  d['reasons'].append('Feed too stale even for recent scenarios')
- return d
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from PIL import Image
+from flask import Flask, jsonify, Response
+from playbook import scan, regular_open
+
+app=Flask(__name__)
+ET=ZoneInfo('America/New_York')
+data_lock=Lock()
+cached_rows=None
+cached_at=0
+news_lock=Lock()
+news_cache=None
+news_at=0
+def get_rows(now):
+    global cached_rows,cached_at
+    with data_lock:
+        if cached_rows is not None and now-cached_at<35: return cached_rows
+        req=urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/ES%3DF?interval=1m&range=2d',headers={'User-Agent':'Mozilla/5.0'})
+        with urllib.request.urlopen(req,timeout=10) as f: d=json.load(f)['chart']['result'][0]
+        q=d['indicators']['quote'][0]; rows={}
+        for t,o,h,l,c,v in zip(d['timestamp'],q['open'],q['high'],q['low'],q['close'],q.get('volume',[None]*len(d['timestamp']))):
+            if t+60>now or any(x is None or not math.isfinite(x) for x in (o,h,l,c)):continue
+            if l>min(o,c) or h<max(o,c) or h<l:continue
+            v=v if v is not None and math.isfinite(v) and v>=0 else None
+            rows[t]=[t,o,h,l,c,v]
+        if not rows: raise ValueError('No completed candles')
+        cached_rows=sorted(rows.values(),key=lambda b:b[0]);cached_at=now
+        return cached_rows
+def parse_bls(raw):
+    raw=re.sub(r'\r?\n[ \t]','',raw)
+    events=[]
+    for event in raw.split('BEGIN:VEVENT')[1:]:
+        event=event.split('END:VEVENT')[0]
+        st=re.search(r'^DTSTART([^:]*):([^\r\n]+)',event,re.M)
+        name=re.search(r'^SUMMARY(?:;[^:]*)?:([^\r\n]+)',event,re.M)
+        if not st or not name:continue
+        params,value=st.groups()
+        try:
+            if value.endswith('Z'): t=datetime.strptime(value,'%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+            elif 'T' in value:
+                zone=re.search(r'TZID=([^;:]+)',params)
+                tz=ZoneInfo(zone.group(1)) if zone else ET
+                t=datetime.strptime(value,'%Y%m%dT%H%M%S').replace(tzinfo=tz)
+            else:continue
+            events.append(dict(name=name.group(1).replace('\\,',','),time=int(t.timestamp())))
+        except (ValueError,KeyError):continue
+    return sorted(events,key=lambda x:x['time'])
+def news_watch(now):
+    global news_cache,news_at
+    with news_lock:
+        if news_cache is None or now-news_at>=1800:
+            try:
+                req=urllib.request.Request('https://www.bls.gov/schedule/news_release/bls.ics',headers={'User-Agent':'Mozilla/5.0'})
+                with urllib.request.urlopen(req,timeout=5) as f: events=parse_bls(f.read(2_000_000).decode('utf-8'))
+                if not events or max(x['time'] for x in events)<now:raise ValueError('No future releases in calendar')
+                news_cache=events;news_at=now
+            except Exception:
+                app.logger.warning('BLS calendar unavailable')
+                return dict(status='BLS calendar unavailable; breaking news and Fed coverage unknown',events=[],blocked=True)
+        events=[x for x in news_cache if now-15*60<=x['time']<=now+24*3600]
+        near=any(abs(x['time']-now)<=15*60 for x in events)
+        return dict(status='Scheduled BLS release risk (within 15 min)' if near else 'No BLS release within 15 min; other news unknown',events=events[:8],blocked=near)
 @app.get('/api')
 def api():
- try:
-  req=urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/ES%3DF?interval=1m&range=2d',headers={'User-Agent':'Mozilla/5.0'})
-  with urllib.request.urlopen(req,timeout=12) as r: d=json.load(r)['chart']['result'][0]
-  q=d['indicators']['quote'][0]
-  now=time.time()
-  rows=[(t,c,h,l,v or 0) for t,c,h,l,v in zip(d['timestamp'],q['close'],q['high'],q['low'],q.get('volume',[0]*len(d['timestamp']))) if None not in (c,h,l) and t+60<=now]
-  rows=sorted({b[0]:b for b in rows}.values(),key=lambda b:b[0])
-  result=snapshot(rows,now)
-  # Chart only: use actual Yahoo OHLC values, never infer missing opens.
-  # Match chart end to the same completed bar used by the analysis.
-  chart_end=result['bar_time']
-  candles=[]
-  for t,o,h,l,c in zip(d['timestamp'],q.get('open',[]),q['high'],q['low'],q['close']):
-   if not chart_end-120*60<=t<chart_end: continue
-   if any(v is None or not math.isfinite(v) for v in (o,h,l,c)): continue
-   if l>min(o,c) or h<max(o,c): continue
-   candles.append([t,o,h,l,c])
-  result['chart_bars']=sorted({b[0]:b for b in candles}.values(),key=lambda b:b[0])
-  result['entry_status']=entry_status(result)
-  result['ui_version']='chart-v17'
-  return jsonify(result)
- except Exception:
-  app.logger.exception('Market analysis unavailable')
-  return jsonify(error='Market data unavailable'),503
+    try:
+        now=time.time()
+        d=scan(get_rows(now),now)
+        d['news_detail']=news_watch(now)
+        return jsonify(d)
+    except Exception:
+        app.logger.exception('Playbook analysis unavailable')
+        return jsonify(error='Market data unavailable'),503
 @app.get('/manifest.json')
 def manifest():
  return jsonify(name='Market Weather',short_name='Market Weather',id='/',start_url='/',scope='/',display='standalone',background_color='#09131e',theme_color='#09131e',icons=[{'src':'/brand-icon-v2-192.png','sizes':'192x192','type':'image/png','purpose':'any'},{'src':'/brand-icon-v2-512.png','sizes':'512x512','type':'image/png','purpose':'any'}])
@@ -434,29 +90,8 @@ def brand_icon(size):
  return Response(brand_png(size),mimetype='image/png',headers={'Cache-Control':'public, max-age=86400'})
 @app.get('/')
 def home():
- return Response("""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#09131e"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" sizes="180x180" href="/brand-icon-v2-180.png"><link rel="icon" type="image/png" href="/brand-icon-v2-192.png"><meta name="apple-mobile-web-app-title" content="Market Weather"><title>Market Weather · ES</title><style>:root{color-scheme:dark;--bg:#09131e;--card:#111f2d;--line:#263a4b;--text:#eef5fc;--muted:#9cafc0;--green:#43e6b0;--amber:#f5c76b;--red:#ff8190;--blue:#69ccf1}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% 0,#15313d 0,transparent 34rem),var(--bg);color:var(--text);font:15px system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}main{max-width:620px;margin:auto;padding:max(16px,env(safe-area-inset-top)) 14px calc(24px + env(safe-area-inset-bottom))}header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0 14px}h1{font-size:clamp(18px,5vw,26px);margin:0;letter-spacing:-.7px}h2{font-size:17px;margin:0 0 12px;letter-spacing:-.2px}.logo{color:var(--green);margin-right:6px}.brand{flex:1;min-width:0;line-height:1}.brand img{display:block;width:min(100%,240px);height:auto;border-radius:10px}.brand .small{display:block;margin:5px 0 0 8px;font-weight:600;letter-spacing:.6px}.range-panel{margin-top:14px;text-align:left;border:1px solid var(--line);border-radius:12px;padding:10px;background:#0c1924}.range-track{height:8px;border-radius:999px;background:linear-gradient(90deg,#43e6b0,#455561 25%,#455561 75%,#ff8190);position:relative;margin:12px 4px}.range-marker{position:absolute;top:-4px;width:3px;height:16px;background:#fff;border-radius:2px;transform:translateX(-50%)}.card{background:linear-gradient(145deg,#152635,#101d29);border:1px solid var(--line);border-radius:18px;padding:15px;margin:12px 0;box-shadow:0 6px 24px #0002}.hero{padding:12px 14px 16px;text-align:center}.pill{display:inline-block;padding:7px 10px;border-radius:999px;background:#263444;border:1px solid #3b4e60;font-size:11px;font-weight:750;letter-spacing:.25px;white-space:nowrap}.green{color:var(--green)}.amber{color:var(--amber)}.red{color:var(--red)}.muted{color:var(--muted)}.pill.green,.verdict.green{background:#143b32;border-color:#286953}.pill.amber,.verdict.amber{background:#3b3020;border-color:#775e32}.pill.red,.verdict.red{background:#39252c;border-color:#75404a}.gauge{width:100%;max-width:330px;display:block;margin:0 auto;overflow:visible}.verdict{padding:12px 8px;border:1px solid var(--line);border-radius:12px;font-size:19px;font-weight:850;letter-spacing:.2px;margin:4px 0 10px}.tags{display:flex;justify-content:center;gap:8px;flex-wrap:wrap}.quote{margin:12px 0 3px;font-size:21px;font-weight:750}.small{font-size:12px;color:var(--muted);line-height:1.5}.frames{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:14px}.frame,.tile{border:1px solid var(--line);background:#0c1924;border-radius:11px;padding:10px 7px;min-width:0}.frame{font-size:12px;font-weight:650}.frame b{display:block;font-size:22px;line-height:1.3}.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.tile label{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);margin-bottom:5px}.tile strong{font-size:clamp(15px,4.7vw,23px);letter-spacing:-.55px;display:block;overflow-wrap:anywhere}.tile.entry{border-left:3px solid var(--blue);background:#112a3a}.tile.stop{border-left:3px solid var(--red);background:#30202b}.tile.target{border-left:3px solid var(--green);background:#12312c}.stats{margin-top:9px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));text-align:center}.stat{padding:8px 3px;border-right:1px solid var(--line)}.stat:last-child{border:0}.stat b{display:block;font-size:19px;margin-top:4px}.score-row{display:grid;grid-template-columns:105px 1fr 45px;align-items:center;gap:8px;margin:12px 0;font-size:12px}.score-row span:last-child{text-align:right}.track{height:9px;background:#293b4a;border-radius:99px;overflow:hidden}.fill{height:100%;background:linear-gradient(90deg,#259e92,#45e5b1);border-radius:99px}.risk-item{display:flex;gap:9px;align-items:flex-start;padding:9px 10px;margin:7px 0;border:1px solid #534733;border-radius:10px;background:#2c2821;color:#f5d99e;font-size:13px}.risk-item i{font-style:normal;color:var(--amber);font-weight:bold}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.levels .tile{border-left:2px solid #409f9a}.levels .tile strong{font-size:clamp(13px,4vw,19px)}.actions{display:grid;grid-template-columns:1.4fr 1fr;gap:8px}button{font:inherit;font-weight:720;min-height:45px;border-radius:12px;padding:10px 7px;border:1px solid #40576a;background:#233647;color:var(--text);cursor:pointer}button.primary{background:linear-gradient(120deg,#53edba,#23bd91);color:#05241c;border-color:#43d6a4}button:disabled{opacity:.5}button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}.secondary-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}#alertstatus{min-height:18px}.notice{font-size:12px;color:var(--muted);line-height:1.5;margin-top:10px}.section-icon{color:var(--blue);margin-right:6px}.risk-title{color:var(--amber)}.scenario-status{font-size:12px;margin-bottom:12px;color:var(--muted)}@media(max-width:360px){main{padding-left:9px;padding-right:9px}.card{padding:12px}.score-row{grid-template-columns:86px 1fr 37px}.tile{padding:8px 5px}.pill{font-size:10px}}</style></head><body><main><header><h1 class="brand"><img src="/static/market-logo.webp" width="300" height="120" alt="Market Weather"><span class="small">ES FUTURES</span></h1><div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><span id="fresh" class="pill amber">Checking data</span><button id="refreshBtn" onclick="refresh()">↻ Refresh</button></div></header><section class="card hero" id="main" aria-live="polite">Loading market analysis…</section><section class="card" id="marketChart"><h2>ES · 1-minute chart</h2><p class="small">Waiting for candle data.</p></section><section class="card" id="setup"><h2>◎ Potential trade scenario</h2><p class="small">Waiting for data.</p></section><section class="card" id="breakdown"><h2>▥ Score breakdown</h2><p class="small">Waiting for data.</p></section><section class="card" id="levels"><h2>▤ Key levels</h2><p class="small">Waiting for data.</p></section><section class="card"><h2>Notifications &amp; controls</h2><div class="actions"><button class="primary" onclick="enableAlerts()">♧ Enable notifications</button></div><div class="secondary-actions"><button onclick="testAlerts()">Send test</button><button onclick="disableAlerts()">Disable alerts</button></div><p id="alertstatus" class="small" role="status"></p><p class="notice">Yahoo ES=F continuous proxy. Data may be delayed; exact contract, economic news and order-book liquidity are unverified. Score is an unvalidated heuristic, not a probability. No live entry recommendation from delayed data. Alerts during regular US trading hours: crossing above 55 (heads-up) and above 70 (strong conditions). Only upward tier crossings; rearm after falling to or below the threshold. Five-point test alerts are disabled. Delayed observations are not entry signals.</p></section><section class="card" id="radar"><h2 class="risk-title">◇ Risk radar</h2><p class="small">Waiting for data.</p></section></main><script>let regPromise='serviceWorker' in navigator?navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready):null;if(regPromise)regPromise.catch(()=>{});function status(s){document.getElementById('alertstatus').textContent=s}async function post(path,s){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}async function enableAlerts(){try{if(!regPromise||!('PushManager' in window)||!('Notification' in window))throw Error('On iPhone, add this app to Home Screen from Safari and open it there.');let perm=await Notification.requestPermission();if(perm!=='granted')throw Error('Notification permission not granted');let reg=await regPromise;let k=await (await fetch('/push/key')).json();if(!k.enabled)throw Error('Server push not configured');let b=k.publicKey.replace(/-/g,'+').replace(/_/g,'/');let key=Uint8Array.from(atob(b+'='.repeat((4-b.length%4)%4)),c=>c.charCodeAt(0));let s=await reg.pushManager.getSubscription();if(!s)s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await post('/push/subscribe',s);status('Notifications enabled. Use Send test to verify delivery.')}catch(e){status(e.message)}}async function testAlerts(){try{if(!regPromise)throw Error('Install the app first');let s=await (await regPromise).pushManager.getSubscription();if(!s)throw Error('Enable notifications first');await post('/push/subscribe',s);await post('/push/test',s);status('Test accepted by push provider. Check your notifications.')}catch(e){status(e.message)}}async function disableAlerts(){try{let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/unsubscribe',s);await s.unsubscribe()}status('Notifications disabled')}catch(e){status(e.message)}}let restoring=false;async function restore(){if(restoring)return;restoring=true;try{if(!regPromise)return;let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/subscribe',s);status('Notifications enabled · server subscription refreshed')}else{status('Notifications not enabled on this installation.')}}catch(e){status(e.message)}finally{restoring=false}}restore();const el=id=>document.getElementById(id);const fmt=x=>x==null||!Number.isFinite(Number(x))?'—':Number(x).toFixed(2);const money=x=>x==null||!Number.isFinite(Number(x))?'—':'USD '+Number(x).toFixed(0);const esc=x=>String(x??'—').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));function tile(label,value,cls=''){return '<div class="tile '+cls+'"><label>'+esc(label)+'</label><strong>'+esc(value)+'</strong></div>'}function stat(label,value){return '<div class="stat"><span class="small">'+esc(label)+'</span><b>'+esc(value)+'</b></div>'}function gauge(value){let known=value!=null&&Number.isFinite(Number(value)),n=known?Math.max(0,Math.min(100,Number(value))):0;let angle=Math.PI*(1-n/100),x=160+108*Math.cos(angle),y=132-108*Math.sin(angle);let color=!known?'#9cafc0':n>=70?'#43e6b0':n>=50?'#f5c76b':'#ff8190';return '<svg class="gauge" viewBox="0 0 320 157" role="img" aria-label="'+(known?'Heuristic score '+n+' out of 100':'Score unavailable')+'"><defs><linearGradient id="arc" x1="0%" x2="100%"><stop offset="0%" stop-color="#ed6578"/><stop offset="50%" stop-color="#eac16c"/><stop offset="70%" stop-color="#70d7a0"/><stop offset="100%" stop-color="#2ac49d"/></linearGradient></defs><path d="M35 132 A125 125 0 0 1 285 132" fill="none" stroke="#283c49" stroke-width="16" stroke-linecap="round"/><path d="M35 132 A125 125 0 0 1 285 132" fill="none" stroke="url(#arc)" opacity="'+(known?1:.25)+'" stroke-width="16" stroke-linecap="round"/>'+[0,20,40,60,80,100].map(v=>{let a=Math.PI*(1-v/100);return '<text x="'+(160+147*Math.cos(a))+'" y="'+(132-130*Math.sin(a)+5)+'" fill="#a9bac7" font-size="10" text-anchor="middle">'+v+'</text>'}).join('')+(known?'<line x1="160" y1="132" x2="'+x+'" y2="'+y+'" stroke="#f4f9ff" stroke-width="3" stroke-linecap="round" opacity=".9"/><circle cx="160" cy="132" r="6" fill="#eaf8f4"/>':'')+'<rect x="105" y="43" width="110" height="65" rx="12" fill="#122630" opacity=".96"/><text x="160" y="85" text-anchor="middle" font-size="49" font-weight="850" fill="'+color+'">'+(known?n:'—')+'</text><text x="160" y="104" text-anchor="middle" fill="#b2c2cf" font-size="10" font-weight="700">MARKET QUALITY / 100</text></svg>'}function rangePanel(r){if(!r)return '';let pos=Math.max(0,Math.min(100,r.position*100));return '<div class="range-panel"><div class="small">RANGE SCALPING · '+esc(r.zone)+'</div><div class="range-track"><div class="range-marker" style="left:'+pos+'%"></div></div><div class="three">'+tile('Support',fmt(r.low))+tile('Midpoint',fmt(r.midpoint))+tile('Resistance',fmt(r.high))+'</div><div class="small" style="margin-top:8px">Width '+fmt(r.width)+' pts · Boundary tests '+esc(r.lower_tests)+' / '+esc(r.upper_tests)+' · '+(r.confirmed?'Rejection observed':r.zone==='BREAKOUT RISK'?'Boundary breached':r.zone==='MIDDLE'?'Wait for an edge':'Rejection not confirmed')+'</div></div>'}function rejectionReasons(reasons){return (reasons||[]).map(s=>'<div class="risk-item"><i>!</i><span>'+esc(s)+'</span></div>').join('')}function tradePlans(d){let plans=d.watch_plans||[];return '<div class="range-panel"><h2>Conditional trade plans — watch only</h2><p class="small">Current entry verdict: '+esc(d.entry_status)+'. These scenarios cannot override it.</p><p class="small">'+(d.age>20?'Data too stale for numerical watch levels.':d.age>2?'Delayed market snapshot — not current entry prices.':'Watch levels only — confirm on your live chart.')+'</p>'+(plans.length?plans.map(p=>'<div style="margin:14px 0"><div class="'+(p.side==='LONG'?'green':'red')+'" style="font-weight:750">'+esc(p.side)+' · '+esc(p.kind)+'</div>'+(p.blocks?.length?'<div class="scenario-status red" style="margin:6px 0;font-weight:750">NOT QUALIFIED — WATCH ONLY</div>'+rejectionReasons(p.blocks):'<div class="scenario-status muted" style="margin:6px 0">Conditional only — confirm trigger</div>')+'<div class="three">'+tile('Watch price',fmt(p.entry),'entry')+tile('Stop',fmt(p.stop),'stop')+tile('Target',fmt(p.target),'target')+'</div><div class="stats">'+stat('Risk',money(p.risk))+stat('Reward',money(p.reward))+stat('R/R',fmt(p.rr))+'</div><p class="small">Trigger: '+esc(p.condition)+'</p><p class="small">'+(!p.blocks?.length&&p.rr<2?'Meets minimum, below preferred 2:1. ':'')+'Not an entry signal.</p></div>').join(''):'<p class="small">No reliable recent market data. Refresh for planning levels.</p>')+'<p class="notice">Hypothetical levels, not orders. Breakout targets are volatility-based projections, not verified resistance/support. Recalculate risk at actual entry.</p></div>'}function forecastPanel(d){let f=d.forecast,r=d.forecast_replay;if(!f)return '<div class="range-panel"><h2>Next 3–5 minutes</h2><p class="small">Forecast unavailable — insufficient recent data.</p></div>';let hist=f.status==='HISTORICAL ONLY';let headline=hist?'HISTORICAL ONLY':f.direction==='WAIT'?'No strong move hypothesis':f.direction==='UP'?'↗ UP hypothesis':'↘ DOWN hypothesis';return '<div class="range-panel"><h2>Next 3–5 minutes · experimental</h2><p class="small">Current entry verdict: '+esc(d.entry_status)+'. Forecast cannot override it.</p><div class="scenario-status muted">'+headline+'</div><div class="three">'+tile('Evidence',esc(f.evidence)+'/100')+tile('Good move',fmt(f.threshold)+' pts')+tile('Adverse limit',fmt(f.adverse_limit)+' pts')+'</div><p class="small">'+(hist?'Bar-close hypothesis: '+esc(f.direction)+' · '+esc(f.age_seconds)+' sec old. Not a prediction from now.':'Experimental bar-close forecast · not a probability or trade signal.')+'</p>'+(f.reasons?.length?'<p class="small">'+esc(f.reasons.join(' · '))+'</p>':'')+(r?'<p class="small">Historical replay: '+esc(r.eligible)+' eligible bars · not live or independently validated.</p>'+[3,5].map(h=>{let x=r.results[String(h)];return '<div class="small">'+h+'m: '+x.good_moves+'/'+x.predictions+' good moves · '+x.directional_hits+'/'+x.predictions+' correct directions</div>'}).join(''):'')+'</div>'}function entryRoomPanel(d){let c=d.entry_context||{};if(c.level==null||d.age>20)return '';return '<div class="range-panel"><div class="small">Room to '+esc(c.name)+'</div><div class="three">'+tile('Boundary',fmt(c.level))+tile('Room',fmt(c.room)+' pts')+tile('Required',fmt(c.required)+' pts')+'</div>'+(c.block?'<p class="small">'+esc(c.block)+'</p>':'')+'</div>'}let chartWindow=60,chartSnapshot=null,chartSelected=null;
-function chartTime(t){return new Date(t*1000).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',timeZone:'America/New_York'})}
-function setChartWindow(n){chartWindow=n;chartSelected=null;if(chartSnapshot)renderChart(chartSnapshot)}
-function selectChartCandle(t){chartSelected=t;if(chartSnapshot)renderChart(chartSnapshot)}
-function renderChart(d){
- chartSnapshot=d;
- let end=Number(d.bar_time),start=end-chartWindow*60,bars=(d.chart_bars||[]).filter(b=>b.length===5&&b.every(Number.isFinite)&&b[0]>=start&&b[0]<end),buttons=[30,60,120].map(n=>'<button aria-pressed="'+(n===chartWindow)+'" style="padding:7px 10px;flex:1;'+(n===chartWindow?'border-color:#43e6b0;color:#43e6b0':'')+'" onclick="setChartWindow('+n+')">'+n+'m</button>').join('');
- let head='<h2>ES · 1-minute candlesticks</h2><div style="display:flex;gap:6px;margin-bottom:10px">'+buttons+'</div>';
- if(!bars.length){el('marketChart').innerHTML=head+'<p class="small">No complete OHLC candles available for this window.</p>';return}
- let hi=Math.max(...bars.map(b=>b[2])),lo=Math.min(...bars.map(b=>b[3])),pad=Math.max(.25,(hi-lo)*.08),top=hi+pad,bottom=lo-pad;
- let L=8,R=288,T=10,B=208,dx=(R-L)/chartWindow,x=t=>L+(t-start+30)/(chartWindow*60)*(R-L),y=v=>T+(top-v)/(top-bottom)*(B-T),w=Math.max(1,dx*.66);
- let grid='',axes='',candles='',lines='',selected=bars.find(b=>b[0]===chartSelected)||bars[bars.length-1];
- for(let i=0;i<=4;i++){let val=top-(top-bottom)*i/4,yy=y(val);grid+='<line x1="'+L+'" y1="'+yy+'" x2="'+R+'" y2="'+yy+'" stroke="#263a4b" stroke-width="0.7"/>';axes+='<text x="'+(R+5)+'" y="'+(yy+3)+'" fill="#9cafc0" font-size="9">'+esc(fmt(val))+'</text>'}
- for(let i=0;i<=3;i++){let ts=start+(end-start)*i/3,xx=L+(R-L)*i/3;axes+='<text x="'+xx+'" y="225" text-anchor="'+(i===0?'start':i===3?'end':'middle')+'" fill="#9cafc0" font-size="9">'+esc(chartTime(ts))+'</text>'}
- let levels=[['Support',d.support,'#43e6b0'],['Resistance',d.resistance,'#ff8190']];for(let [label,val,col] of levels){if(Number.isFinite(val)&&val>=bottom&&val<=top){let yy=y(val);lines+='<line x1="'+L+'" y1="'+yy+'" x2="'+R+'" y2="'+yy+'" stroke="'+col+'" stroke-dasharray="4 3" stroke-width="1.1" opacity=".85"/>'}}
- for(let b of bars){let [t,o,h,l,c]=b,xx=x(t),col=c>=o?'#43e6b0':'#ff8190',yy=Math.min(y(o),y(c)),height=Math.max(1,Math.abs(y(o)-y(c)));candles+='<g onclick="selectChartCandle('+t+')" style="cursor:crosshair"><title>'+esc(chartTime(t)+' O '+fmt(o)+' H '+fmt(h)+' L '+fmt(l)+' C '+fmt(c))+'</title><rect x="'+(xx-dx/2)+'" y="'+T+'" width="'+dx+'" height="'+(B-T)+'" fill="transparent"/><line x1="'+xx+'" y1="'+y(h)+'" x2="'+xx+'" y2="'+y(l)+'" stroke="'+col+'" stroke-width="1"/><rect x="'+(xx-w/2)+'" y="'+yy+'" width="'+w+'" height="'+height+'" fill="'+col+'"/></g>'}
- let mark='<line x1="'+x(selected[0])+'" y1="'+T+'" x2="'+x(selected[0])+'" y2="'+B+'" stroke="#9cafc0" opacity=".6" stroke-dasharray="2 3" pointer-events="none"/>';
- let status=d.age>20?'STALE — historical only':d.age>2?'DELAYED — '+d.age+' min old':'Completed bars';
- el('marketChart').innerHTML=head+'<p class="small">'+esc(status)+' · as of '+esc(chartTime(end))+' ET</p><svg viewBox="0 0 352 232" width="100%" role="img" aria-label="ES one-minute candlestick chart, '+chartWindow+' minutes">'+grid+lines+candles+mark+axes+'</svg><div class="small"><span class="green">Support '+esc(fmt(d.support))+'</span> · <span class="red">Resistance '+esc(fmt(d.resistance))+'</span> · dashed when in view</div><div class="small" style="margin-top:8px">Selected '+esc(chartTime(selected[0]))+' ET · O '+esc(fmt(selected[1]))+' · H '+esc(fmt(selected[2]))+' · L '+esc(fmt(selected[3]))+' · C '+esc(fmt(selected[4]))+'</div><p class="notice">Tap a candle for OHLC. Same Yahoo ES=F feed as the score; '+bars.length+' completed candles. Gaps are left blank. Not real-time trading data.</p>';
-}
-function render(d){renderChart(d);let stale=d.age>20,delayed=d.age>2,tone=d.verdict==='FAVORABLE CANDIDATE'?'green':d.verdict==='DELAYED OBSERVATION'?'amber':'red';el('fresh').className='pill '+(stale?'red':delayed?'amber':'green');el('fresh').textContent=stale?'Stale data':delayed?'Delayed data':'Recent bar';let biasTone=d.bias==='LONG'?'green':d.bias==='SHORT'?'red':'amber';let frame=Object.entries(d.timeframes||{}).sort(([a],[b])=>parseInt(a,10)-parseInt(b,10)).map(([k,v])=>'<div class="frame">'+esc(k)+'<b class="'+(v==='UP'?'green':v==='DOWN'?'red':'amber')+'">'+(v==='UP'?'↑':v==='DOWN'?'↓':'→')+'</b><span class="small">'+esc(v)+'</span></div>').join('');el('main').innerHTML='<div class="small">ENTRY READINESS · PRIMARY VERDICT</div><div class="verdict '+(d.setup?.valid?'green':'amber')+'">'+esc(d.entry_status)+'</div>'+entryRoomPanel(d)+gauge(d.score)+'<div class="small">Market score describes conditions, not entry permission.</div><div class="small">Raw score '+esc(d.raw_score)+' · 3–10m momentum '+esc(d.pressure?.direction)+' ('+esc(d.direction_strength)+'/100 strength)</div><div class="tags"><span class="pill '+biasTone+'">'+(d.bias==='LONG'?'↗ ':d.bias==='SHORT'?'↘ ':'→ ')+'Bias: '+esc(d.bias)+'</span><span class="pill">'+esc(d.regime)+'</span></div><div class="quote">ES '+fmt(d.price)+'</div><div class="small">Completed bar '+esc(d.age)+' min old · '+(d.bar_time?esc(new Date(d.bar_time*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit',timeZone:'America/New_York'}))+' ET':'')+'</div><div class="frames">'+frame+'</div>'+forecastPanel(d)+rangePanel(d.range_info);let x=d.setup||{},complete=x.entry!=null&&x.stop!=null&&x.target!=null,reward=x.target!=null&&x.entry!=null?Math.abs(x.target-x.entry)*50:null;el('setup').innerHTML='<h2><span class="section-icon">◎</span>'+(d.strategy==='RANGE'?'Range scalp scenario':'Potential trade scenario')+'</h2><div class="scenario-status '+(x.valid?'green':'red')+'">'+esc(d.entry_status)+'</div><div class="small">Risk limit USD '+esc(x.max_risk??200)+' · Minimum R/R '+esc(x.min_rr??1.5)+':1 · Preferred '+esc(x.preferred_rr??2)+':1</div>'+(!x.valid?rejectionReasons(d.reasons):'')+(complete&&!stale?'<div class="three">'+tile(x.valid?'Reference':'Diagnostic only',fmt(x.entry),'entry')+tile('Stop',fmt(x.stop),'stop')+tile('Target',fmt(x.target),'target')+'</div><div class="stats">'+stat('Planned risk',money(x.risk))+stat('Potential reward',money(reward))+stat('Reward / risk',fmt(x.rr))+'</div>':'')+'<div class="notice">Illustrative levels, before fees and slippage. '+(x.valid?'Verify data and news before considering any trade.':'Rejected levels are diagnostic only, not an entry signal.')+'</div>'+tradePlans(d);let weights=d.strategy==='RANGE'?{'Range stability':30,'Structure':25,'Volatility':20,'Trade room':15,'Participation':10}:{'Trend':30,'Structure':25,'Volatility':20,'Trade room':15,'Participation':10};el('breakdown').innerHTML='<h2><span class="section-icon">▥</span>Score breakdown</h2>'+Object.entries(weights).map(([k,max])=>{let v=d.score==null?null:d.components?.[k],pct=v==null?0:Math.max(0,Math.min(100,v/max*100));return '<div class="score-row"><span>'+esc(k==='Trend'?'Trend alignment':k)+'</span><div class="track" role="meter" aria-label="'+esc(k)+'" aria-valuemin="0" aria-valuemax="'+max+'" aria-valuenow="'+(v??0)+'"><div class="fill" style="width:'+pct+'%"></div></div><span>'+(v??'—')+'/'+max+'</span></div>'}).join('')+'<div class="small">Raw component total '+esc(d.component_total)+' · displayed score smoothed across completed bars, risk override may lower it · not a probability</div>';let reasons=d.reasons||[];el('radar').innerHTML='<h2 class="risk-title">◇ Risk radar</h2>'+(reasons.length?reasons.map(s=>'<div class="risk-item"><i>!</i><span>'+esc(s)+'</span></div>').join(''):'<p class="small">No measured blockers. Confirmation still required.</p>')+'<div class="risk-item"><i>!</i><span>News: '+esc(d.news)+'</span></div>';el('levels').innerHTML='<h2><span class="section-icon">▤</span>Key levels</h2><div class="levels">'+[['VWAP (RTH)',d.vwap],['Prior RTH high',d.prior_high],['Prior RTH low',d.prior_low],['Opening high',d.opening_high],['Opening low',d.opening_low],['Support',d.support],['Resistance',d.resistance],['1m mean range',d.volatility],['Volatility ratio',d.volatility_ratio]].map(([k,v])=>tile(k,fmt(v)+(k==='Volatility ratio'&&v!=null?'×':''))).join('')+'</div><p class="notice">Opening range: first 15 minutes of regular trading. Support/resistance are rolling or range boundaries, not guaranteed barriers. Missing levels are shown as —.</p>'}let busy=false;async function refresh(){if(busy)return;busy=true;el('refreshBtn').disabled=true;restore();try{let r=await fetch('/api',{cache:'no-store'}),d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Request failed');if(d.ui_version&&d.ui_version!=='chart-v17'){location.reload();return}render(d)}catch(e){el('fresh').className='pill red';el('fresh').textContent='Unavailable';el('main').innerHTML=gauge(null)+'<div class="verdict red">WAIT — DATA UNAVAILABLE</div><p class="small">No current market analysis. Refresh to retry.</p>';['marketChart','setup','breakdown','radar','levels'].forEach(id=>{el(id).innerHTML='<h2>'+({marketChart:'ES · 1-minute chart',setup:'Potential trade scenario',breakdown:'Score breakdown',radar:'Risk radar',levels:'Key levels'}[id])+'</h2><p class="small">Unavailable — no current data.</p>'})}finally{busy=false;el('refreshBtn').disabled=false}}refresh();setInterval(refresh,60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});</script></body></html>""",mimetype='text/html',headers={'Cache-Control':'no-store, max-age=0'})
+    return Response((Path(app.root_path)/'playbook.html').read_text(encoding='utf-8'),mimetype='text/html',headers={'Cache-Control':'no-store, max-age=0'})
 
-# Web Push: one background poller in the existing single Gunicorn worker.
 import os, base64, threading, sqlite3, re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -530,54 +165,43 @@ def unsubscribe():
 @app.get('/sw.js')
 def service_worker():
  return Response("""self.addEventListener('push',e=>{let d=e.data?e.data.json():{};e.waitUntil(self.registration.showNotification(d.title||'Market Weather',{body:d.body||'Market update',tag:d.tag||'market-weather',icon:'/brand-icon-v2-192.png'}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",mimetype='application/javascript',headers={'Cache-Control':'no-cache'})
-def score_tier(score):
- if score is None: return 0
- return 2 if score>70 else 1 if score>55 else 0
-def notification_candidate(d,previous):
- score=d.get('score')
- age=d.get('age',99)
- if score is None or age>20: return None
- tier=score_tier(score)
- if tier<=score_tier(previous): return None
- title='STRONG CONDITIONS — above 70' if tier==2 else 'HEADS-UP — above 55'
- body=f"{title} | Score {score}/100 | {d.get('bias','NEUTRAL')} | {entry_status(d)}"
- if previous is not None: body+=f" | Previous {previous}"
- forecast=d.get('forecast') or {}
- if forecast:
-  body+=f" | Experimental hypothesis (not entry): {forecast.get('direction','WAIT')}"
- if age>2: body=f"DELAYED ({age} min) | "+body
- return body+' | Observation only, verify live chart.'
+def observation(d):
+    # No order placement, no live entry recommendation, and no stale notifications.
+    if not d.get('market_open') or d.get('age_seconds',9999)>90 or d.get('news_detail',{}).get('blocked',True):return None
+    for p in d.get('patterns',[]):
+        if p.get('observation_eligible') and p.get('volume_ratio') is not None and p['volume_ratio']>=1:
+            ident=p['name']+':'+str(p['level'])
+            body=f"{p['name']} | {p['match']}% pattern match | {p['side']} scenario | Level {p['level']:.2f} | Verify live NT8 and news; Yahoo timing unverified."
+            return ident,body
+    return None
 def monitor():
- app.logger.warning('Market Weather push monitor started — thresholds >55 and >70')
- while True:
-  try:
-   now=datetime.now(ZoneInfo('America/New_York'))
-   regular=now.weekday()<5 and 570<=now.hour*60+now.minute<960
-   if public and regular:
-    with db() as c: rows=c.execute('SELECT endpoint,payload,score_seen,score_bar FROM subscriptions').fetchall()
-    if not rows: app.logger.warning('Push check: no registered subscriptions')
-    if rows:
-     with app.app_context():
-      response=api()
-      d=response.get_json() if not isinstance(response,tuple) else {}
-     score=d.get('score'); bar=d.get('bar_time')
-     app.logger.warning('Push check: subscriptions=%d score=%s age=%s tier=%d',len(rows),score,d.get('age'),score_tier(score))
-     for endpoint,payload,seen,seen_bar in rows:
-      if score is None or bar is None or d.get('age',99)>20 or (seen_bar is not None and bar<=seen_bar): continue
-      if seen_bar is not None and bar-seen_bar>20*60: seen=None
-      alert=notification_candidate(d,seen)
-      try:
-       if alert:
-        send_push(json.loads(payload),alert,tag=f'mw-threshold-{bar}')
-        app.logger.warning('Threshold alert accepted: previous=%s current=%s tier=%d bar=%s',seen,score,score_tier(score),bar)
-       with db() as c: c.execute('UPDATE subscriptions SET score_seen=?,score_bar=? WHERE endpoint=?',(score,bar,endpoint))
-      except WebPushException as e:
-       app.logger.warning('Push provider response status=%s',e.response.status_code if e.response is not None else 'unknown')
-       if e.response is not None and e.response.status_code in (404,410):
-        with db() as c: c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
-       else: app.logger.warning('Push delivery failed')
-      except Exception: app.logger.exception('Subscription alert error')
-  except Exception: app.logger.exception('Push monitor error')
-  time.sleep(60)
+    app.logger.warning('Pattern playbook monitor started')
+    while True:
+        try:
+            now=time.time()
+            if public and regular_open(now):
+                with db() as c:
+                    c.execute('CREATE TABLE IF NOT EXISTS pattern_alerts (endpoint TEXT PRIMARY KEY, pattern TEXT, sent REAL)')
+                    rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
+                if rows:
+                    with app.app_context():
+                        response=api()
+                        d=response.get_json() if not isinstance(response,tuple) else {}
+                    event=observation(d)
+                    if event:
+                        ident,body=event
+                        for endpoint,payload in rows:
+                            with db() as c: prior=c.execute('SELECT pattern,sent FROM pattern_alerts WHERE endpoint=?',(endpoint,)).fetchone()
+                            if prior and (now-prior[1]<300 or (prior[0]==ident and now-prior[1]<1800)):continue
+                            try:
+                                send_push(json.loads(payload),body,tag='mw-pattern-'+str(d['bar_time']))
+                                with db() as c:c.execute('INSERT INTO pattern_alerts VALUES(?,?,?) ON CONFLICT(endpoint) DO UPDATE SET pattern=excluded.pattern,sent=excluded.sent',(endpoint,ident,now))
+                            except WebPushException as e:
+                                if e.response is not None and e.response.status_code in (404,410):
+                                    with db() as c:c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
+                                else:app.logger.warning('Pattern push delivery failed')
+                            except Exception:app.logger.exception('Pattern notification error')
+        except Exception:app.logger.exception('Pattern monitor error')
+        time.sleep(60)
 if public:
- threading.Thread(target=monitor,daemon=True,name='market-push').start()
+    threading.Thread(target=monitor,daemon=True,name='pattern-push').start()
