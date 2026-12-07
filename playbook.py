@@ -30,9 +30,9 @@ def oriented(b,s):
     return [b[0],s*b[1],b[2] if s==1 else -b[3],b[3] if s==1 else -b[2],s*b[4],b[5]]
 def template(name,side):
     # Original schematic, not a reproduction of a published figure.
-    if 'Engulfing' in name: points=[6,5,4,3,5.2,6.4]
+    if 'engulfing' in name.lower(): points=[6,5,4,3,5.2,6.4]
     elif name in ('Hammer','Shooting star'): points=[7,6,5,3.5,5.1,6]
-    elif 'Double' in name: points=[7,5,2,5,2.1,4,5.7,6.5]
+    elif 'double' in name.lower(): points=[7,5,2,5,2.1,4,5.7,6.5]
     elif 'flag' in name.lower(): points=[1,3,6,5.8,5.2,5.3,4.7,6.3,7]
     elif 'triangle' in name.lower(): points=[2,6,3,6,4,6,5,6.6,7.4]
     elif 'Failed' in name: points=[6,4,3,4,2.2,3.8,5,6]
@@ -40,7 +40,7 @@ def template(name,side):
     if side==-1: points=[10-x for x in points]
     return points
 def sample_candles(name,side):
-    if 'Engulfing' in name: a=[[7,7.2,5.8,6],[6,6.2,4.8,5],[4.8,6.5,4.6,6.3]]
+    if 'engulfing' in name.lower(): a=[[7,7.2,5.8,6],[6,6.2,4.8,5],[4.8,6.5,4.6,6.3]]
     elif name in ('Hammer','Shooting star'): a=[[7,7.2,5.8,6],[6,6.1,4.8,5],[5,5.35,3.1,5.25]]
     else: return None
     return a if side==1 else [[10-o,10-l,10-h,10-c] for o,h,l,c in a]
@@ -133,7 +133,23 @@ def scan(rows,now):
         p['volume_note']='Unavailable' if rv is None else 'Above recent median' if rv>=1.25 else 'Not elevated'
         p['state']='Confirmed on 5m' if p['confirmed'] else '1m confirmation' if fresh else 'Developing — wait for confirmation'
         p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
+        p['observation_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=20*60 and result['market_open'])
     result['patterns']=patterns[:5]
+    # Compare against earlier five-minute bar-close matches, with non-overlapping outcomes.
+    # This is a small descriptive sample, not independent validation or a trading win rate.
+    if patterns:
+        historical={}
+        for i in range(24,len(b)-2):
+            if b[i+1][0]-b[i][0]!=300: continue
+            for old in evaluate(b[max(0,i-29):i+1]):
+                if old['match']<80 or not old['confirmed']: continue
+                side=1 if old['side']=='UP' else -1
+                historical.setdefault(old['name'],[]).append(int((b[i+1][4]-b[i][4])*side>0))
+        for p in result['patterns']:
+            sample=historical.get(p['name'],[])
+            p['historical_sample']=len(sample)
+            p['historical_hits']=sum(sample)
+            p['historical_direction_rate']=round(100*sum(sample)/len(sample)) if len(sample)>=20 else None
     result['status']='Pattern match found' if patterns else 'No recognizable pattern above 55% match'
     result['support']=min(x[3] for x in b[-21:-1]);result['resistance']=max(x[2] for x in b[-21:-1])
     return result
