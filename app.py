@@ -1,32 +1,106 @@
 import time, json, urllib.request, statistics
 from flask import Flask,jsonify,Response
 app=Flask(__name__)
+# Analysis v2: completed one-minute candles, explicitly heuristic.
+def clamp(x): return max(0,min(1,x))
+def tick(x): return round(x*4)/4
+def efficiency(closes):
+ travel=sum(abs(b-a) for a,b in zip(closes,closes[1:]))
+ return abs(closes[-1]-closes[0])/max(travel,.25)
+def direction(closes,atr):
+ change=closes[-1]-closes[0]
+ return 1 if change>atr else -1 if change < -atr else 0
+def analyze(rows,now):
+ a=rows[-60:]
+ if len(a)<60 or a[-1][0]-a[0][0]>65*60: raise ValueError('Insufficient continuous bars')
+ t,p,_,_,_=a[-1]
+ age=max(0,int((now-(t+60))/60))
+ c=[x[1] for x in a]
+ ranges=[x[2]-x[3] for x in a]
+ atr=max(.25,statistics.mean(ranges[-15:]))
+ baseline=max(.25,statistics.median(ranges[:-15]))
+ ratio=atr/baseline
+ dirs=[direction(c[-n:],atr) for n in (5,15,30,60)]
+ sign=dirs[1] if dirs[1]==dirs[2] else 0
+ bias='LONG' if sign==1 else 'SHORT' if sign==-1 else 'NEUTRAL'
+ labels=['UP' if x==1 else 'DOWN' if x==-1 else 'FLAT' for x in dirs]
+ eff=efficiency(c[-30:])
+ alignment=sum(x==sign for x in dirs)/4 if sign else 0
+ support=min(x[3] for x in a[-30:]); resistance=max(x[2] for x in a[-30:])
+ shock=ratio>=2 or max(ranges[-3:])>=max(4*baseline,4)
+ regime='VOLATILITY SHOCK' if shock else 'CLEAN TREND' if eff>=.45 and alignment>=.75 else 'CHOP' if eff<.25 else 'MIXED / RANGE'
+ # Confirmed local pivots, excluding the current bar.
+ lows=[a[i][3] for i in range(2,len(a)-2) if a[i][3]<=min(a[j][3] for j in (i-2,i-1,i+1,i+2))]
+ highs=[a[i][2] for i in range(2,len(a)-2) if a[i][2]>=max(a[j][2] for j in (i-2,i-1,i+1,i+2))]
+ entry=tick(p); stop=None; target=None; risk=None; rr=None
+ if sign:
+  pivots=[x for x in (lows if sign==1 else highs) if (entry-x)*sign>=max(.5,atr*.5)]
+  if pivots:
+   pivot=max(pivots) if sign==1 else min(pivots)
+   stop=tick(pivot-sign*.25)
+   risk=round(abs(entry-stop)*50,2)
+   obstacles=[x for x in (highs if sign==1 else lows) if (x-entry)*sign>.25]
+   if obstacles:
+    barrier=min(obstacles) if sign==1 else max(obstacles)
+    target=tick(barrier-sign*.25)
+    rr=round((target-entry)*sign/max(abs(entry-stop),.25),2)
+ # Session VWAP uses reported volume, not order book data.
+ et=ZoneInfo('America/New_York')
+ stamp=datetime.fromtimestamp(t,et)
+ day=stamp.date()
+ session=[x for x in rows if datetime.fromtimestamp(x[0],et).date()==day and 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<960]
+ volume=sum(x[4] for x in session)
+ vwap=sum((x[1]+x[2]+x[3])/3*x[4] for x in session)/volume if volume else None
+ previous=[x for x in rows if datetime.fromtimestamp(x[0],et).date()<day and 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<960]
+ prior_day=datetime.fromtimestamp(previous[-1][0],et).date() if previous else None
+ prior=[x for x in previous if datetime.fromtimestamp(x[0],et).date()==prior_day] if prior_day else []
+ # Don't label a partial session as the full prior day.
+ prior_complete=len(prior)>=375
+ opening=[x for x in session if 570<=datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<585]
+ overnight=[x for x in rows if datetime.fromtimestamp(x[0],et).date()==day and datetime.fromtimestamp(x[0],et).hour*60+datetime.fromtimestamp(x[0],et).minute<570]
+ recentvol=statistics.mean(x[4] for x in a[-5:])
+ basevol=statistics.mean(x[4] for x in a[:-5])
+ participation=recentvol/basevol if basevol>0 else None
+ ext=abs(p-statistics.mean(c[-15:]))/atr
+ structure=clamp((eff-.15)/.55)
+ volatility=clamp(1-abs(ratio-1)/1.5)
+ room=clamp((rr or 0)/2)
+ # No cross-market/news inputs: never award points for missing evidence.
+ parts={'Trend':round(30*alignment),'Structure':round(25*structure),'Volatility':round(20*volatility),'Trade room':round(15*room),'Participation':round(10*clamp(participation or 0))}
+ score=sum(parts.values())
+ reasons=[]
+ if age>2: reasons.append('Delayed feed — no live entry recommendation')
+ if not sign: reasons.append('5–60 min directions need stronger alignment')
+ if regime!='CLEAN TREND': reasons.append('Market is not a clean trend')
+ if shock: reasons.append('Volatility shock')
+ if ext>3: reasons.append('Price extended from short-term mean')
+ if stop is None: reasons.append('No confirmed structural stop')
+ elif risk>200: reasons.append('Structural stop exceeds USD 200 before costs')
+ if rr is None or rr<2: reasons.append('Insufficient room for 2:1 reward/risk')
+ if score<70: reasons.append('Heuristic score below 70')
+ # Delayed observations may describe a historical scenario; never alert as live.
+ historical_ok=not any(r for r in reasons if not r.startswith('Delayed feed')) and age<=20
+ valid=historical_ok and age<=2
+ if age>20: reasons.append('Feed too stale even for recent scenarios')
+ return dict(price=p,age=age,bar_time=t+60,bias=bias,score=score if age<=20 else None,verdict='FAVORABLE CANDIDATE' if valid else 'DELAYED OBSERVATION' if historical_ok else 'WAIT',regime=regime,timeframes=dict(zip(['5m','15m','30m','60m'],labels)),components=parts,reasons=reasons,volatility=round(atr,2),volatility_ratio=round(ratio,2),efficiency=round(eff,2),support=support,resistance=resistance,vwap=round(vwap,2) if vwap is not None else None,prior_high=max(x[2] for x in prior) if prior_complete else None,prior_low=min(x[3] for x in prior) if prior_complete else None,opening_high=max(x[2] for x in opening) if len(opening)==15 else None,opening_low=min(x[3] for x in opening) if len(opening)==15 else None,setup=dict(entry=entry,stop=stop,target=target,risk=risk,rr=rr,valid=valid,historical=historical_ok),news='Not integrated — check economic calendar',source='Yahoo ES=F continuous proxy; exact contract unverified')
 @app.get('/api')
 def api():
  try:
-  req=urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/ES%3DF?interval=5m&range=1d',headers={'User-Agent':'Mozilla/5.0'})
+  req=urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/ES%3DF?interval=1m&range=2d',headers={'User-Agent':'Mozilla/5.0'})
   with urllib.request.urlopen(req,timeout=12) as r: d=json.load(r)['chart']['result'][0]
   q=d['indicators']['quote'][0]
-  rows=[(t,c,h,l) for t,c,h,l in zip(d['timestamp'],q['close'],q['high'],q['low']) if None not in (c,h,l)]
-  t,p,_,_=rows[-1]; a=rows[-20:]
-  if len(a)<20: raise ValueError()
-  closes=[x[1] for x in a]; atr=statistics.mean(x[2]-x[3] for x in a)
-  delta=statistics.mean(closes[-5:])-statistics.mean(closes)
-  score=round(min(79,40+abs(delta)/max(atr,.25)*15)); age=max(0,int((time.time()-t)/60))
-  bias='LONG' if delta>0 else 'SHORT'
-  support=min(x[3] for x in a); resistance=max(x[2] for x in a)
-  tick=lambda x: round(x*4)/4
-  entry=tick(p); direction=1 if bias=='LONG' else -1
-  stop=tick(entry-direction*4); target=tick(entry+direction*8)
-  valid=age<30 and score>=60 and ((resistance>=target) if direction==1 else (support<=target))
-  return jsonify(setup=dict(entry=entry,stop=stop,target=target,risk=200,valid=valid),price=p,bias='LONG' if delta>0 else 'SHORT',score=score if age<30 else None,verdict='SELECTIVE' if score>=60 and age<30 else 'WAIT',support=min(x[3] for x in a),resistance=max(x[2] for x in a),volatility=round(atr,2),age=age)
- except Exception: return jsonify(error='Market data unavailable'),503
+  now=time.time()
+  rows=[(t,c,h,l,v or 0) for t,c,h,l,v in zip(d['timestamp'],q['close'],q['high'],q['low'],q.get('volume',[0]*len(d['timestamp']))) if None not in (c,h,l) and t+60<=now]
+  return jsonify(analyze(rows,now))
+ except Exception:
+  app.logger.exception('Market analysis unavailable')
+  return jsonify(error='Market data unavailable'),503
 @app.get('/manifest.json')
 def manifest():
  return jsonify(name='Market Weather',short_name='Market Weather',start_url='/',display='standalone',background_color='#101722',theme_color='#101722')
 @app.get('/')
 def home():
- return Response("""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.json"><title>Market Weather</title><style>body{background:#101722;color:#edf2fa;font:17px system-ui;margin:24px;max-width:520px}h1{font-size:24px}section{background:#1b2636;border-radius:18px;padding:20px;margin:14px 0}strong{font-size:48px}small{color:#aab9cc}button{background:#334a66;color:white;border:0;padding:12px;border-radius:10px}</style></head><body><h1>Market Weather · ES</h1><section id="main">Loading…</section><section id="levels"></section><section id="setup"></section><button onclick="enableAlerts()">Enable notifications</button><button onclick="testAlerts()">Send test</button> <button onclick="disableAlerts()">Disable</button><p id="alertstatus"></p><small>Delayed Yahoo Finance data. Preliminary trend-only score; imbalance, news, liquidity and risk/reward are not measured. Not an entry signal. Background alerts use delayed data during US regular market hours.</small><p><button onclick="refresh()">Refresh</button></p><script>let regPromise='serviceWorker' in navigator?navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready):null;if(regPromise)regPromise.catch(()=>{});function status(s){document.getElementById('alertstatus').textContent=s}async function post(path,s){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}async function enableAlerts(){try{if(!regPromise||!('PushManager' in window)||!('Notification' in window))throw Error('On iPhone, add this app to Home Screen from Safari and open it there.');let perm=await Notification.requestPermission();if(perm!=='granted')throw Error('Notification permission not granted');let reg=await regPromise;let k=await (await fetch('/push/key')).json();if(!k.enabled)throw Error('Server push not configured');let b=k.publicKey.replace(/-/g,'+').replace(/_/g,'/');let key=Uint8Array.from(atob(b+'='.repeat((4-b.length%4)%4)),c=>c.charCodeAt(0));let s=await reg.pushManager.getSubscription();if(!s)s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await post('/push/subscribe',s);status('Notifications enabled. Use Send test to verify delivery.')}catch(e){status(e.message)}}async function testAlerts(){try{if(!regPromise)throw Error('Install the app first');let s=await (await regPromise).pushManager.getSubscription();if(!s)throw Error('Enable notifications first');await post('/push/subscribe',s);await post('/push/test',s);status('Test accepted by push provider. Check your notifications.')}catch(e){status(e.message)}}async function disableAlerts(){try{let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/unsubscribe',s);await s.unsubscribe()}status('Notifications disabled')}catch(e){status(e.message)}}async function restore(){try{if(!regPromise)return;let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/subscribe',s);status('Notifications enabled')}}catch(e){status(e.message)}}restore();async function refresh(){try{let r=await fetch('/api',{cache:'no-store'}),d=await r.json();if(d.error)throw Error(d.error);document.getElementById('main').innerHTML='<small>Preliminary score</small><br><strong>'+(d.score??'—')+'</strong> / 100<h2>'+d.verdict+'</h2>ES '+d.price.toFixed(2)+' · '+d.bias+' bias<br><small>Bar age: '+d.age+' min</small>';document.getElementById('levels').innerHTML='Support: '+d.support.toFixed(2)+'<br>Resistance: '+d.resistance.toFixed(2)+'<br>Mean 5-min range: '+d.volatility+' points';let x=d.setup;document.getElementById('setup').innerHTML='<h2>Potential trade scenario</h2>'+(x.valid?d.bias+' — confirmation required':'WAIT — no qualifying scenario')+'<br>Reference entry: '+x.entry.toFixed(2)+'<br>Invalidation: '+x.stop.toFixed(2)+'<br>Target: '+x.target.toFixed(2)+'<br>Illustrative risk: USD '+x.risk+' per ES before fees/slippage<br><small>Fixed 4-point risk / 8-point target. Not a live entry signal.</small>';}catch(e){document.getElementById('main').textContent='WAIT — data unavailable';document.getElementById('levels').textContent='';document.getElementById('setup').textContent='No setup — data unavailable'}}refresh();setInterval(refresh,60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});</script></body></html>""",mimetype='text/html')
+ return Response("""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.json"><title>Market Weather</title><style>body{background:#101722;color:#edf2fa;font:17px system-ui;margin:24px;max-width:520px}h1{font-size:24px}section{background:#1b2636;border-radius:18px;padding:20px;margin:14px 0}strong{font-size:48px}small{color:#aab9cc}button{background:#334a66;color:white;border:0;padding:12px;border-radius:10px}</style></head><body><h1>Market Weather · ES</h1><section id="main">Loading…</section><section id="levels"></section><section id="setup"></section><button onclick="enableAlerts()">Enable notifications</button><button onclick="testAlerts()">Send test</button> <button onclick="disableAlerts()">Disable</button><p id="alertstatus"></p><small>Yahoo Finance data can be delayed. Score is an unvalidated heuristic, not a probability. News and order-book liquidity are unverified. Push alerts require fresh data and a qualifying scenario.</small><p><button onclick="refresh()">Refresh</button></p><script>let regPromise='serviceWorker' in navigator?navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready):null;if(regPromise)regPromise.catch(()=>{});function status(s){document.getElementById('alertstatus').textContent=s}async function post(path,s){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(s)});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}async function enableAlerts(){try{if(!regPromise||!('PushManager' in window)||!('Notification' in window))throw Error('On iPhone, add this app to Home Screen from Safari and open it there.');let perm=await Notification.requestPermission();if(perm!=='granted')throw Error('Notification permission not granted');let reg=await regPromise;let k=await (await fetch('/push/key')).json();if(!k.enabled)throw Error('Server push not configured');let b=k.publicKey.replace(/-/g,'+').replace(/_/g,'/');let key=Uint8Array.from(atob(b+'='.repeat((4-b.length%4)%4)),c=>c.charCodeAt(0));let s=await reg.pushManager.getSubscription();if(!s)s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await post('/push/subscribe',s);status('Notifications enabled. Use Send test to verify delivery.')}catch(e){status(e.message)}}async function testAlerts(){try{if(!regPromise)throw Error('Install the app first');let s=await (await regPromise).pushManager.getSubscription();if(!s)throw Error('Enable notifications first');await post('/push/subscribe',s);await post('/push/test',s);status('Test accepted by push provider. Check your notifications.')}catch(e){status(e.message)}}async function disableAlerts(){try{let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/unsubscribe',s);await s.unsubscribe()}status('Notifications disabled')}catch(e){status(e.message)}}async function restore(){try{if(!regPromise)return;let s=await (await regPromise).pushManager.getSubscription();if(s){await post('/push/subscribe',s);status('Notifications enabled')}}catch(e){status(e.message)}}restore();async function refresh(){try{let r=await fetch('/api',{cache:'no-store'}),d=await r.json();if(d.error)throw Error(d.error);let fmt=x=>x==null?'—':Number(x).toFixed(2);let esc=x=>String(x).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));document.getElementById('main').innerHTML='<small>Heuristic tradability score · not probability</small><br><strong>'+(d.score??'—')+'</strong> / 100<h2>'+d.verdict+'</h2>ES '+fmt(d.price)+' · '+d.bias+'<br>'+d.regime+'<br><small>Completed bar: '+d.age+' min old · '+esc(d.source)+'</small><p>'+Object.entries(d.timeframes).map(([k,v])=>k+': '+v).join(' · ')+'</p><small>'+Object.entries(d.components).map(([k,v])=>k+' '+v).join(' · ')+'</small>';document.getElementById('levels').innerHTML='<h2>Market structure</h2>Support: '+fmt(d.support)+'<br>Resistance: '+fmt(d.resistance)+'<br>RTH VWAP: '+fmt(d.vwap)+'<br>Previous RTH high / low: '+fmt(d.prior_high)+' / '+fmt(d.prior_low)+'<br>Opening 15m high / low: '+fmt(d.opening_high)+' / '+fmt(d.opening_low)+'<br>Mean 1-min range: '+fmt(d.volatility)+' points<br>Volatility vs baseline: '+fmt(d.volatility_ratio)+'x';let x=d.setup;document.getElementById('setup').innerHTML='<h2>Risk radar</h2>'+ (d.reasons.length?d.reasons.map(esc).join('<br>'):'No measured blockers; news still unverified')+'<br><small>News: '+esc(d.news)+'</small><h2>Potential scenario</h2>'+(x.valid?'Confirmation required':x.historical?'Historical observation only':'WAIT — no qualifying scenario')+'<br>Reference: '+fmt(x.entry)+'<br>Structural invalidation: '+fmt(x.stop)+'<br>Target before resistance/support: '+fmt(x.target)+'<br>Risk before fees: USD '+fmt(x.risk)+'<br>Reward/risk: '+fmt(x.rr)+'<br><small>Illustrative only. No execution recommendation based on delayed data.</small>';}catch(e){document.getElementById('main').textContent='WAIT — data unavailable';document.getElementById('levels').textContent='';document.getElementById('setup').textContent='No setup — data unavailable'}}refresh();setInterval(refresh,60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});</script></body></html>""",mimetype='text/html')
 
 # Web Push: one background poller in the existing single Gunicorn worker.
 import os, base64, threading, sqlite3, re
@@ -107,9 +181,9 @@ def monitor():
      with app.app_context():
       response=api()
       d=response.get_json() if not isinstance(response,tuple) else {}
-     if d.get('setup',{}).get('valid') and d.get('score',0)>=60 and d.get('age',99)<30:
+     if d.get('setup',{}).get('valid') and d.get('score',0)>=70 and d.get('age',99)<=2:
       x=d['setup']; bias=d['bias']
-      body=f"{bias} scenario | Score {d['score']}/100 | Reference {x['entry']:.2f} | Stop {x['stop']:.2f} | Target {x['target']:.2f} | Delayed data; confirmation required."
+      body=f"{bias} scenario | Score {d['score']}/100 | Reference {x['entry']:.2f} | Stop {x['stop']:.2f} | Target {x['target']:.2f} | Verify feed and news; confirmation required."
       for endpoint,payload,last,previous in rows:
        if time.time()-last<300 or previous==bias: continue
        try:
