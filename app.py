@@ -195,6 +195,24 @@ def monitor():
         try:
             now=time.time()
             session=notification_session(now)
+            # Temporary transport-only test for today's regular session.
+            # Intentionally independent of market scores, freshness and news filters.
+            if public and session == '2026-12-08':
+                with db() as c:
+                    rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
+                app.logger.warning('Minute push test: %d registered subscriptions',len(rows))
+                stamp=datetime.fromtimestamp(now,ET).strftime('%I:%M:%S %p ET')
+                for endpoint,payload in rows:
+                    try:
+                        send_push(json.loads(payload),f"TEST ONLY | {stamp} | One-minute notification check; not a market signal.",tag='mw-test-'+str(int(now//60)))
+                        app.logger.warning('Minute push test accepted by provider')
+                    except WebPushException as e:
+                        status=e.response.status_code if e.response is not None else None
+                        app.logger.warning('Minute push test rejected; provider status=%s',status)
+                    except Exception as e:
+                        app.logger.warning('Minute push test failed: %s',type(e).__name__)
+                time.sleep(60)
+                continue
             if public and session and regular_open(now):
                 with db() as c:
                     c.execute('CREATE TABLE IF NOT EXISTS playbook_alert_state_v2 (endpoint TEXT PRIMARY KEY, session TEXT, armed INTEGER, peak INTEGER, score_bar INTEGER, confirmation TEXT)')
