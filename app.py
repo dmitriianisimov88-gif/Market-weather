@@ -166,41 +166,83 @@ def unsubscribe():
 def service_worker():
  return Response("""self.addEventListener('push',e=>{let d=e.data?e.data.json():{};e.waitUntil(self.registration.showNotification(d.title||'Market Weather',{body:d.body||'Market update',tag:d.tag||'market-weather',icon:'/brand-icon-v2-192.png'}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",mimetype='application/javascript',headers={'Cache-Control':'no-cache'})
 def observation(d):
-    # No order placement, no live entry recommendation, and no stale notifications.
+    # Confirmed-trigger alerts remain informational and require fresh timestamps,
+    # available volume and no scheduled BLS release risk.
     if not d.get('market_open') or d.get('age_seconds',9999)>90 or d.get('news_detail',{}).get('blocked',True):return None
     for p in d.get('patterns',[]):
-        if p.get('observation_eligible') and p.get('volume_ratio') is not None and p['volume_ratio']>=1:
-            ident=p['name']+':'+str(p['level'])
-            body=f"{p['name']} | {p['match']}% pattern match | {p['side']} scenario | Level {p['level']:.2f} | Verify live NT8 and news; Yahoo timing unverified."
+        t=p.get('trigger') or {}
+        if p.get('observation_eligible') and t.get('confirmation_new') and p.get('volume_ratio') is not None and p['volume_ratio']>=1:
+            ident=f"{p['name']}:{t['price']}:{t['confirmed_at']}"
+            body=f"TRIGGER CONFIRMED | {p['name']} {p['match']}% | {t['direction']} | {t['condition']}"
             return ident,body
     return None
+def score_transition(score,available,armed,peak):
+    # Hysteresis: one strong alert until the score reaches 50 or disappears.
+    if not available:return armed,peak,None
+    if score is None:
+        return False,None,'lost' if armed else None
+    if armed:
+        if score<=50:return False,None,'weak'
+        return True,max(peak or score,score),None
+    if score>70:return True,score,'strong'
+    return False,None,None
+def notification_session(now):
+    d=datetime.fromtimestamp(now,ET)
+    return d.date().isoformat() if d.weekday()<5 and 570<=d.hour*60+d.minute<960 else None
 def monitor():
-    app.logger.warning('Pattern playbook monitor started')
+    app.logger.warning('Pattern playbook trigger and similarity monitor started')
     while True:
         try:
             now=time.time()
-            if public and regular_open(now):
+            session=notification_session(now)
+            if public and session and regular_open(now):
                 with db() as c:
-                    c.execute('CREATE TABLE IF NOT EXISTS pattern_alerts (endpoint TEXT PRIMARY KEY, pattern TEXT, sent REAL)')
+                    c.execute('CREATE TABLE IF NOT EXISTS playbook_alert_state_v2 (endpoint TEXT PRIMARY KEY, session TEXT, armed INTEGER, peak INTEGER, score_bar INTEGER, confirmation TEXT)')
                     rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
                 if rows:
                     with app.app_context():
                         response=api()
                         d=response.get_json() if not isinstance(response,tuple) else {}
+                    if not d.get('market_open') or d.get('age_seconds',9999)>90:
+                        time.sleep(60)
+                        continue
+                    bar=d.get('score_bar_time')
+                    available=bool(d.get('score_available') and bar is not None and 0<=now-bar<=390)
+                    score=d.get('best_score'); pattern=d.get('best_pattern')
                     event=observation(d)
-                    if event:
-                        ident,body=event
-                        for endpoint,payload in rows:
-                            with db() as c: prior=c.execute('SELECT pattern,sent FROM pattern_alerts WHERE endpoint=?',(endpoint,)).fetchone()
-                            if prior and (now-prior[1]<300 or (prior[0]==ident and now-prior[1]<1800)):continue
-                            try:
-                                send_push(json.loads(payload),body,tag='mw-pattern-'+str(d['bar_time']))
-                                with db() as c:c.execute('INSERT INTO pattern_alerts VALUES(?,?,?) ON CONFLICT(endpoint) DO UPDATE SET pattern=excluded.pattern,sent=excluded.sent',(endpoint,ident,now))
-                            except WebPushException as e:
-                                if e.response is not None and e.response.status_code in (404,410):
-                                    with db() as c:c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
-                                else:app.logger.warning('Pattern push delivery failed')
-                            except Exception:app.logger.exception('Pattern notification error')
+                    for endpoint,payload in rows:
+                        with db() as c:
+                            prior=c.execute('SELECT session,armed,peak,score_bar,confirmation FROM playbook_alert_state_v2 WHERE endpoint=?',(endpoint,)).fetchone()
+                        armed,peak,last_bar,last_confirmation=(bool(prior[1]),prior[2],prior[3],prior[4]) if prior and prior[0]==session else (False,None,None,None)
+                        messages=[]
+                        if available and (last_bar is None or bar>last_bar):
+                            old_peak=peak
+                            armed,peak,kind=score_transition(score,True,armed,peak)
+                            last_bar=bar
+                            if kind=='strong':
+                                p=next((p for p in d.get('patterns',[]) if p['name']==pattern and p['match']==score),{})
+                                t=p.get('trigger') or {}
+                                body=f"STRONG PATTERN | {pattern} {score}% similarity"
+                                if t:body+=f" | {t['direction']} | {t['condition']}"
+                                messages.append(body)
+                            elif kind=='weak':messages.append(f"PATTERN WEAKENING | Best similarity {score}% (previous peak {old_peak}%) | Reassess; not an exit order")
+                            elif kind=='lost':messages.append(f"PATTERN LOST | Previous peak {old_peak}% | No scored formation now; reassess")
+                        if event and event[0]!=last_confirmation:
+                            last_confirmation=event[0]
+                            messages.append(event[1])
+                        try:
+                            if messages:
+                                stamp=datetime.fromtimestamp(d['bar_time'],ET).strftime('%I:%M %p ET')
+                                send_push(json.loads(payload),' | '.join(messages)+f" | Bar {stamp} | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
+                            with db() as c:
+                                c.execute('INSERT INTO playbook_alert_state_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation',(endpoint,session,int(armed),peak,last_bar,last_confirmation))
+                        except WebPushException as e:
+                            if e.response is not None and e.response.status_code in (404,410):
+                                with db() as c:
+                                    c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
+                                    c.execute('DELETE FROM playbook_alert_state_v2 WHERE endpoint=?',(endpoint,))
+                            else:app.logger.warning('Pattern push delivery failed')
+                        except Exception:app.logger.exception('Pattern notification error')
         except Exception:app.logger.exception('Pattern monitor error')
         time.sleep(60)
 if public:
