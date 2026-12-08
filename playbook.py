@@ -47,11 +47,13 @@ def sample_candles(name,side):
 def evaluate(bars):
     if len(bars)<24 or not continuous(bars[-24:],300): return []
     raw=bars[-30:]; a=max(.25,median(x[2]-x[3] for x in raw[-20:-1])); out=[]
-    def add(name,s,features,start,level,confirmed,source,scenario):
+    def add(name,s,features,start,level,confirmed,source,scenario,invalidation=None):
         if any(w<=0 for _,w,_ in features): return
         match=round(100*sum(w*clip(v) for _,w,v in features)/sum(w for _,w,v in features))
         if match<55:return
-        out.append(dict(name=name,side='UP' if s==1 else 'DOWN',match=match,
+        formation=[oriented(x,s) for x in raw[start:]]
+        invalidation=min(x[3] for x in formation) if invalidation is None else invalidation
+        out.append(dict(name=name,side='UP' if s==1 else 'DOWN',match=match,invalidation=round(s*(invalidation-.25),2),
             confirmed=bool(confirmed),start=raw[start][0],end=raw[-1][0]+300,
             level=round(s*level,2),features=[dict(label=k,match=round(100*clip(v)),weight=w) for k,w,v in features],
             source=source,scenario=scenario,template=template(name,s),example_candles=sample_candles(name,s),
@@ -82,7 +84,7 @@ def evaluate(bars):
             context=clip((b[max(0,i-4)][4]-left)/(2*a))
             add('Double bottom' if s==1 else 'Double top',s,
                 [('Matching extrema',35,near(left,right,1.5*a)),('Intervening swing',30,clip(depth/(2*a))),('Prior directional move',20,context),('Neckline recovery',15,clip((c-max(left,right))/max(depth,.25)))],
-                i,neck,c>=neck+.25,CHART+'/double-bottom-reversal' if s==1 else CHART+'/double-top-reversal','Neckline break after two level tests')
+                i,neck,c>=neck+.25,CHART+'/double-bottom-reversal' if s==1 else CHART+'/double-top-reversal','Neckline break after two level tests',min(left,right))
             break
         # Flag: impulse followed by compact countertrend consolidation.
         pole=b[-13:-6]; flag=b[-6:-1]; move=pole[-1][4]-pole[0][4]
@@ -116,7 +118,7 @@ def evaluate(bars):
     return sorted(out,key=lambda x:(x['match'],x['confirmed']),reverse=True)
 def scan(rows,now):
     b=aggregate(rows,now); latest=rows[-1]; age=max(0,int(now-latest[0]-60))
-    result=dict(version='playbook-v1',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
+    result=dict(version='playbook-v2',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
         market_open=regular_open(now),feed='Yahoo ES=F; delay not guaranteed',news='Not connected — check economic calendar',
         bars=b[-48:],one_minute=rows[-30:],patterns=[],probability_status='Uncalibrated; match is not a win probability')
     if not b or len(b)<24 or not continuous(b[-24:],300):
@@ -124,16 +126,34 @@ def scan(rows,now):
     patterns=evaluate(b); last=b[-1]; recent=[x for x in rows if x[0]>=last[0]+300]
     baseline=[x[5] for x in b[-21:-1] if x[5] is not None and x[5]>0]
     rv=round(last[5]/median(baseline),2) if last[5] is not None and len(baseline)>=10 else None
+    previous=evaluate(b[:-1])
     for p in patterns:
         s=1 if p['side']=='UP' else -1; level=p['level']
-        # A confirmed five-minute pattern remains a candidate; a one-minute close can confirm a developing setup.
-        fresh=bool(recent and continuous([rows[rows.index(recent[0])-1]]+recent,60) and s*(recent[-1][4]-level)>=.25)
-        p['one_minute_confirmation']=fresh
+        threshold=round(level+s*.25,2)
+        on_side=(latest[4]-threshold)*s>=0
+        invalidated=(latest[4]-p['invalidation'])*s<=0
+        tail=[rows[rows.index(recent[0])-1]]+recent if recent and rows.index(recent[0])>0 else []
+        contiguous=bool(tail and continuous(tail,60))
+        fresh=bool(recent and contiguous and on_side)
+        crossing=None
+        if contiguous:
+            for prev,cur in zip(tail,tail[1:]):
+                if (prev[4]-threshold)*s<0 and (cur[4]-threshold)*s>=0: crossing=cur[0]+60
+        # Only a new five-minute confirmation or a recent one-minute crossing can send an alert.
+        prior_confirmed=any(q['name']==p['name'] and q['side']==p['side'] and q['level']==level and q['confirmed'] for q in previous)
+        if p['confirmed'] and not prior_confirmed and on_side:
+            crossing=max(crossing or 0,last[0]+300)
+        active=bool(on_side and not invalidated and (p['confirmed'] or fresh))
+        p['one_minute_confirmation']=fresh and not invalidated
+        direction='above' if s==1 else 'below'
+        opposite='below' if s==1 else 'above'
+        p['trigger']=dict(price=threshold,level=level,condition=f'Completed 1m or 5m close at or {direction} {threshold:.2f}',invalidation_price=p['invalidation'],invalidation_condition=f'Completed close at or {opposite} {p["invalidation"]:.2f}',distance=round(max(0,(threshold-latest[4])*s),2),confirmed=active,invalidated=invalidated,confirmed_at=crossing if active else None,confirmation_new=bool(active and crossing and 0<=now-crossing<=90),direction='LONG' if s==1 else 'SHORT')
+        p['trigger']['status']='INVALIDATED' if invalidated else 'CONFIRMED — VERIFY LIVE' if active else ('WAIT FOR RECONFIRMATION' if p['confirmed'] else ('WAIT FOR BREAKOUT' if s==1 else 'WAIT FOR BREAKDOWN'))
         p['volume_ratio']=rv
         p['volume_note']='Unavailable' if rv is None else 'Above recent median' if rv>=1.25 else 'Not elevated'
-        p['state']='Confirmed on 5m' if p['confirmed'] else '1m confirmation' if fresh else 'Developing — wait for confirmation'
+        p['state']='Invalidated' if invalidated else 'Confirmed on 5m; trigger held' if active and p['confirmed'] else '1m confirmation; trigger held' if active else 'Trigger no longer held — wait for reconfirmation' if p['confirmed'] else 'Developing — wait for confirmation'
         p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
-        p['observation_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=20*60 and result['market_open'])
+        p['observation_eligible']=bool(p['match']>=80 and p['trigger']['confirmation_new'] and age<=90 and result['market_open'])
     result['patterns']=patterns[:5]
     # Compare against earlier five-minute bar-close matches, with non-overlapping outcomes.
     # This is a small descriptive sample, not independent validation or a trading win rate.
@@ -152,4 +172,8 @@ def scan(rows,now):
             p['historical_direction_rate']=round(100*sum(sample)/len(sample)) if len(sample)>=20 else None
     result['status']='Pattern match found' if patterns else 'No recognizable pattern above 55% match'
     result['support']=min(x[3] for x in b[-21:-1]);result['resistance']=max(x[2] for x in b[-21:-1])
+    for p in result['patterns']:
+        t=p['trigger']; side=1 if p['side']=='UP' else -1
+        ref=result['resistance'] if side==1 else result['support']
+        t['next_reference']=ref if (ref-t['price'])*side>0 and (ref-result['price'])*side>0 else None
     return result
