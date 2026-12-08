@@ -44,13 +44,13 @@ def sample_candles(name,side):
     elif name in ('Hammer','Shooting star'): a=[[7,7.2,5.8,6],[6,6.1,4.8,5],[5,5.35,3.1,5.25]]
     else: return None
     return a if side==1 else [[10-o,10-l,10-h,10-c] for o,h,l,c in a]
-def evaluate(bars):
+def evaluate(bars,min_match=55):
     if len(bars)<24 or not continuous(bars[-24:],300): return []
     raw=bars[-30:]; a=max(.25,median(x[2]-x[3] for x in raw[-20:-1])); out=[]
     def add(name,s,features,start,level,confirmed,source,scenario,invalidation=None):
         if any(w<=0 for _,w,_ in features): return
         match=round(100*sum(w*clip(v) for _,w,v in features)/sum(w for _,w,v in features))
-        if match<55:return
+        if match<min_match:return
         formation=[oriented(x,s) for x in raw[start:]]
         invalidation=min(x[3] for x in formation) if invalidation is None else invalidation
         out.append(dict(name=name,side='UP' if s==1 else 'DOWN',match=match,invalidation=round(s*(invalidation-.25),2),
@@ -123,10 +123,15 @@ def scan(rows,now):
         bars=b[-48:],one_minute=rows[-30:],patterns=[],probability_status='Uncalibrated; match is not a win probability')
     if not b or len(b)<24 or not continuous(b[-24:],300):
         result['status']='Waiting for 24 continuous completed five-minute candles';return result
-    patterns=evaluate(b); last=b[-1]; recent=[x for x in rows if x[0]>=last[0]+300]
+    scored=evaluate(b,min_match=0)
+    result['best_score']=scored[0]['match'] if scored else None
+    result['best_pattern']=scored[0]['name'] if scored else None
+    result['score_available']=True
+    result['score_bar_time']=b[-1][0]+300
+    patterns=[p for p in scored if p['match']>=55]; last=b[-1]; recent=[x for x in rows if x[0]>=last[0]+300]
     baseline=[x[5] for x in b[-21:-1] if x[5] is not None and x[5]>0]
     rv=round(last[5]/median(baseline),2) if last[5] is not None and len(baseline)>=10 else None
-    previous=evaluate(b[:-1])
+    previous=evaluate(b[:-1],min_match=0)
     for p in patterns:
         s=1 if p['side']=='UP' else -1; level=p['level']
         threshold=round(level+s*.25,2)
@@ -153,7 +158,7 @@ def scan(rows,now):
         p['volume_note']='Unavailable' if rv is None else 'Above recent median' if rv>=1.25 else 'Not elevated'
         p['state']='Invalidated' if invalidated else 'Confirmed on 5m; trigger held' if active and p['confirmed'] else '1m confirmation; trigger held' if active else 'Trigger no longer held — wait for reconfirmation' if p['confirmed'] else 'Developing — wait for confirmation'
         p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
-        p['observation_eligible']=bool(p['match']>=80 and p['trigger']['confirmation_new'] and age<=90 and result['market_open'])
+        p['observation_eligible']=bool(p['match']>70 and p['trigger']['confirmation_new'] and age<=90 and result['market_open'])
     result['patterns']=patterns[:5]
     # Compare against earlier five-minute bar-close matches, with non-overlapping outcomes.
     # This is a small descriptive sample, not independent validation or a trading win rate.
