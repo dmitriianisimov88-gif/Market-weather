@@ -195,45 +195,36 @@ def monitor():
         try:
             now=time.time()
             session=notification_session(now)
-            # Temporary transport-only test for today's regular session.
-            # Intentionally independent of market scores, freshness and news filters.
-            if public and session == '2026-12-08':
-                with db() as c:
-                    rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
-                app.logger.warning('Minute push test: %d registered subscriptions',len(rows))
-                stamp=datetime.fromtimestamp(now,ET).strftime('%I:%M:%S %p ET')
-                for endpoint,payload in rows:
-                    try:
-                        send_push(json.loads(payload),f"TEST ONLY | {stamp} | One-minute notification check; not a market signal.",tag='mw-test-'+str(int(now//60)))
-                        app.logger.warning('Minute push test accepted by provider')
-                    except WebPushException as e:
-                        status=e.response.status_code if e.response is not None else None
-                        app.logger.warning('Minute push test rejected; provider status=%s',status)
-                    except Exception as e:
-                        app.logger.warning('Minute push test failed: %s',type(e).__name__)
-                time.sleep(60)
-                continue
             if public and session and regular_open(now):
                 with db() as c:
                     c.execute('CREATE TABLE IF NOT EXISTS playbook_alert_state_v2 (endpoint TEXT PRIMARY KEY, session TEXT, armed INTEGER, peak INTEGER, score_bar INTEGER, confirmation TEXT)')
                     rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
+                app.logger.warning('Push check: subscriptions=%d session=%s',len(rows),session)
+                if not rows:
+                    app.logger.warning('Push suppressed: no registered subscriptions')
                 if rows:
                     with app.app_context():
                         response=api()
                         d=response.get_json() if not isinstance(response,tuple) else {}
                     if not d.get('market_open') or d.get('age_seconds',9999)>90:
+                        app.logger.warning('Push suppressed: market_open=%s age_seconds=%s (max 90)',d.get('market_open'),d.get('age_seconds'))
                         time.sleep(60)
                         continue
                     bar=d.get('score_bar_time')
                     available=bool(d.get('score_available') and bar is not None and 0<=now-bar<=390)
                     score=d.get('best_score'); pattern=d.get('best_pattern')
                     event=observation(d)
+                    app.logger.warning('Push inputs: score=%s pattern=%s score_available=%s score_bar=%s age_seconds=%s news_blocked=%s confirmation_eligible=%s',score,pattern,available,bar,d.get('age_seconds'),d.get('news_detail',{}).get('blocked',True),bool(event))
+                    if not event:
+                        app.logger.warning('Breakout alert suppressed: news_blocked=%s candidates=%s',d.get('news_detail',{}).get('blocked',True),[(p.get('name'),p.get('observation_eligible'),(p.get('trigger') or {}).get('confirmation_new'),p.get('volume_ratio')) for p in d.get('patterns',[])])
                     for endpoint,payload in rows:
                         with db() as c:
                             prior=c.execute('SELECT session,armed,peak,score_bar,confirmation FROM playbook_alert_state_v2 WHERE endpoint=?',(endpoint,)).fetchone()
                         armed,peak,last_bar,last_confirmation=(bool(prior[1]),prior[2],prior[3],prior[4]) if prior and prior[0]==session else (False,None,None,None)
                         messages=[]
-                        if available and (last_bar is None or bar>last_bar):
+                        kind=None
+                        new_score_bar=available and (last_bar is None or bar>last_bar)
+                        if new_score_bar:
                             old_peak=peak
                             armed,peak,kind=score_transition(score,True,armed,peak)
                             last_bar=bar
@@ -249,12 +240,18 @@ def monitor():
                             last_confirmation=event[0]
                             messages.append(event[1])
                         try:
+                            if not messages:
+                                reason='score unavailable or stale' if not available else ('score bar already processed' if not new_score_bar else 'no threshold transition')
+                                app.logger.warning('Push no alert: score=%s armed=%s peak=%s reason=%s confirmation_seen=%s',score,armed,peak,reason,bool(event and event[0]==last_confirmation))
                             if messages:
+                                app.logger.warning('Push attempt: events=%s count=%d score=%s',kind,len(messages),score)
                                 stamp=datetime.fromtimestamp(d['bar_time'],ET).strftime('%I:%M %p ET')
                                 send_push(json.loads(payload),' | '.join(messages)+f" | Bar {stamp} | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
+                                app.logger.warning('Push accepted by provider: events=%s count=%d',kind,len(messages))
                             with db() as c:
                                 c.execute('INSERT INTO playbook_alert_state_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation',(endpoint,session,int(armed),peak,last_bar,last_confirmation))
                         except WebPushException as e:
+                            app.logger.warning('Push rejected: provider_status=%s',e.response.status_code if e.response is not None else None)
                             if e.response is not None and e.response.status_code in (404,410):
                                 with db() as c:
                                     c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
