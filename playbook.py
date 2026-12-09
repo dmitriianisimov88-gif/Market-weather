@@ -116,6 +116,32 @@ def evaluate(bars,min_match=55):
                 [('Established boundary',30,clip(len(tests)/3)),('Recovery inside range',35,clip((c-floor)/a)),('Rejection from extreme',35,clip((c-sweep)/(1.5*a)))],
                 -23,floor,True,CHART,'Failed level break followed by rejection')
     return sorted(out,key=lambda x:(x['match'],x['confirmed']),reverse=True)
+def recognition_time(b,pattern):
+    # Earliest observed completed 5m bar in this continuous matching run.
+    # Match name, direction and level; do not confuse formation start with recognition.
+    key=(pattern['name'],pattern['side'],pattern['level'])
+    minimum=55 if pattern['match']>=55 else 0
+    recognized=b[-1][0]+300
+    for i in range(len(b)-2,22,-1):
+        if b[i+1][0]-b[i][0]!=300: break
+        matches=evaluate(b[max(0,i-29):i+1],min_match=minimum)
+        if not any((q['name'],q['side'],q['level'])==key for q in matches): break
+        recognized=b[i][0]+300
+    return recognized
+
+def displayed_confirmation_time(rows,pattern,recognized):
+    # Display only; preserve the scanner's existing confirmation and alert rules.
+    t=pattern['trigger']
+    if not t['confirmed']: return None
+    if t['confirmed_at'] is not None: return t['confirmed_at']
+    side=1 if pattern['side']=='UP' else -1
+    for i in range(len(rows)-1,0,-1):
+        prev,cur=rows[i-1],rows[i]
+        if cur[0]+60<recognized or cur[0]-prev[0]!=60: break
+        if (cur[4]-t['price'])*side<0: break
+        if (prev[4]-t['price'])*side<0: return cur[0]+60
+    return None
+
 def scan(rows,now):
     b=aggregate(rows,now); latest=rows[-1]; age=max(0,int(now-latest[0]-60))
     result=dict(version='playbook-v2',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
@@ -159,6 +185,10 @@ def scan(rows,now):
         p['state']='Invalidated' if invalidated else 'Confirmed on 5m; trigger held' if active and p['confirmed'] else '1m confirmation; trigger held' if active else 'Trigger no longer held — wait for reconfirmation' if p['confirmed'] else 'Developing — wait for confirmation'
         p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
         p['observation_eligible']=bool(p['match']>70 and p['trigger']['confirmation_new'] and age<=90 and result['market_open'])
+    if scored:
+        result['recognized_at']=recognition_time(b,scored[0])
+        if patterns:
+            result['display_confirmed_at']=displayed_confirmation_time(rows,patterns[0],result['recognized_at'])
     result['patterns']=patterns[:5]
     # Compare against earlier five-minute bar-close matches, with non-overlapping outcomes.
     # This is a small descriptive sample, not independent validation or a trading win rate.
