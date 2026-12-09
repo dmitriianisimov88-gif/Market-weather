@@ -110,16 +110,25 @@ if private:
   key=ec.derive_private_key(int.from_bytes(base64.urlsafe_b64decode(private+'='*((-len(private))%4)),'big'),ec.SECP256R1())
   public=b64(key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint))
  except Exception: app.logger.exception('Invalid push key')
+from contextlib import contextmanager
+push_db_lock=Lock()
+@contextmanager
 def db():
- c=sqlite3.connect(DB,timeout=10)
- c.execute('CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, payload TEXT, last REAL DEFAULT 0, bias TEXT DEFAULT "", score_seen INTEGER, score_bar INTEGER)')
- # Existing installs may have the earlier schema.
- for name in ('score_seen','score_bar'):
-  if name not in {r[1] for r in c.execute('PRAGMA table_info(subscriptions)')}:
-   try: c.execute('ALTER TABLE subscriptions ADD COLUMN '+name+' INTEGER')
-   except sqlite3.OperationalError:
-    if name not in {r[1] for r in c.execute('PRAGMA table_info(subscriptions)')}: raise
- return c
+ # Serialize database access within this worker and close every connection.
+ with push_db_lock:
+  c=sqlite3.connect(DB,timeout=10)
+  try:
+   with c:
+    c.execute('CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, payload TEXT, last REAL DEFAULT 0, bias TEXT DEFAULT "", score_seen INTEGER, score_bar INTEGER)')
+    # Existing installs may have the earlier schema.
+    for name in ('score_seen','score_bar'):
+     if name not in {r[1] for r in c.execute('PRAGMA table_info(subscriptions)')}:
+      try: c.execute('ALTER TABLE subscriptions ADD COLUMN '+name+' INTEGER')
+      except sqlite3.OperationalError:
+       if name not in {r[1] for r in c.execute('PRAGMA table_info(subscriptions)')}: raise
+    yield c
+  finally:
+   c.close()
 def allowed(s):
  try:
   u=urlsplit(s['endpoint'])
