@@ -207,6 +207,8 @@ def monitor():
             if public and session and regular_open(now):
                 with db() as c:
                     c.execute('CREATE TABLE IF NOT EXISTS playbook_alert_state_v2 (endpoint TEXT PRIMARY KEY, session TEXT, armed INTEGER, peak INTEGER, score_bar INTEGER, confirmation TEXT)')
+                    if 'high_armed' not in {r[1] for r in c.execute('PRAGMA table_info(playbook_alert_state_v2)')}:
+                        c.execute('ALTER TABLE playbook_alert_state_v2 ADD COLUMN high_armed INTEGER NOT NULL DEFAULT 0')
                     rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
                 app.logger.warning('Push check: subscriptions=%d session=%s',len(rows),session)
                 if not rows:
@@ -231,8 +233,9 @@ def monitor():
                         app.logger.warning('Breakout alert suppressed: news_blocked=%s candidates=%s',d.get('news_detail',{}).get('blocked',True),[(p.get('name'),p.get('observation_eligible'),(p.get('trigger') or {}).get('confirmation_new'),p.get('volume_ratio')) for p in d.get('patterns',[])])
                     for endpoint,payload in rows:
                         with db() as c:
-                            prior=c.execute('SELECT session,armed,peak,score_bar,confirmation FROM playbook_alert_state_v2 WHERE endpoint=?',(endpoint,)).fetchone()
+                            prior=c.execute('SELECT session,armed,peak,score_bar,confirmation,high_armed FROM playbook_alert_state_v2 WHERE endpoint=?',(endpoint,)).fetchone()
                         armed,peak,last_bar,last_confirmation=(bool(prior[1]),prior[2],prior[3],prior[4]) if prior and prior[0]==session else (False,None,None,None)
+                        high_armed=bool(prior[5]) if prior and prior[0]==session else False
                         messages=[]
                         kind=None
                         new_score_bar=available and (last_bar is None or bar>last_bar)
@@ -248,6 +251,10 @@ def monitor():
                                 messages.append(body)
                             elif kind=='weak':messages.append(f"PATTERN WEAKENING | Best similarity {score}% (previous peak {old_peak}%) | Reassess; not an exit order")
                             elif kind=='lost':messages.append(f"PATTERN LOST | Previous peak {old_peak}% | No scored formation now; reassess")
+                            high_now=score is not None and score>=90
+                            if high_now and not high_armed:
+                                messages.append(f"90% THRESHOLD REACHED | {pattern} {score}% similarity")
+                            high_armed=high_now
                         if event and event[0]!=last_confirmation:
                             last_confirmation=event[0]
                             messages.append(event[1])
@@ -264,7 +271,7 @@ def monitor():
                                 send_push(json.loads(payload),prefix+' | '.join(messages)+f" | Bar {stamp}"+delay+" | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
                                 app.logger.warning('Push accepted by provider: events=%s count=%d',kind,len(messages))
                             with db() as c:
-                                c.execute('INSERT INTO playbook_alert_state_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation',(endpoint,session,int(armed),peak,last_bar,last_confirmation))
+                                c.execute('INSERT INTO playbook_alert_state_v2(endpoint,session,armed,peak,score_bar,confirmation,high_armed) VALUES(?,?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation,high_armed=excluded.high_armed',(endpoint,session,int(armed),peak,last_bar,last_confirmation,int(high_armed)))
                         except WebPushException as e:
                             app.logger.warning('Push rejected: provider_status=%s',e.response.status_code if e.response is not None else None)
                             if e.response is not None and e.response.status_code in (404,410):
