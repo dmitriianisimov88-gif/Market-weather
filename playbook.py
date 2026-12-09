@@ -116,41 +116,6 @@ def evaluate(bars,min_match=55):
                 [('Established boundary',30,clip(len(tests)/3)),('Recovery inside range',35,clip((c-floor)/a)),('Rejection from extreme',35,clip((c-sweep)/(1.5*a)))],
                 -23,floor,True,CHART,'Failed level break followed by rejection')
     return sorted(out,key=lambda x:(x['match'],x['confirmed']),reverse=True)
-def timing_details(p,b,rows,now):
-    """Replay completed bars only; first observed matching identity, not formation start."""
-    t=p['trigger']
-    key=(p['name'],p['side'],p['level'])
-    detected=b[-1][0]+300
-    for i in range(len(b)-2,max(22,len(b)-61),-1):
-        if b[i+1][0]-b[i][0]!=300: break
-        if not any((q['name'],q['side'],q['level'])==key for q in evaluate(b[max(0,i-29):i+1])):
-            break
-        detected=b[i][0]+300
-    side=1 if p['side']=='UP' else -1
-    confirmation=t.get('confirmed_at') if t['confirmed'] else None
-    if t['confirmed'] and confirmation is None:
-        for prev,cur in zip(reversed(rows[:-1]),reversed(rows[1:])):
-            if cur[0]+60<detected or cur[0]-prev[0]!=60: break
-            if (cur[4]-t['price'])*side<0: break
-            if (prev[4]-t['price'])*side<0:
-                confirmation=cur[0]+60
-                break
-    p['detected_at']=detected
-    p['detected_age_seconds']=max(0,int(now-detected))
-    t['observed_confirmed_at']=confirmation
-    t['confirmed_age_seconds']=max(0,int(now-confirmation)) if confirmation is not None else None
-    expiry=confirmation+300 if confirmation is not None else None
-    target=t.get('next_reference')
-    if t['invalidated']: status='INVALIDATED'
-    elif not regular_open(now) or now-rows[-1][0]-60>90: status='DELAYED OR CLOSED — NO LIVE SIGNAL'
-    elif not t['confirmed']: status='WAIT FOR CONFIRMATION'
-    elif confirmation is None: status='CONFIRMATION TIME UNKNOWN'
-    elif now>=expiry: status='EXPIRED — WAIT FOR NEW SETUP'
-    elif target is None: status='NO VERIFIED TARGET REFERENCE'
-    else: status='CONFIRMED — VERIFY LIVE; NO TRADE ORDER'
-    p['strategy']=dict(status=status,entry_reference=t['price'],stop_reference=t['invalidation_price'],
-        target_reference=target,expires_at=expiry,window_seconds=300,direction=t['direction'],
-        note='Conditional research references; five-minute observation window, not an approved trade.')
 def scan(rows,now):
     b=aggregate(rows,now); latest=rows[-1]; age=max(0,int(now-latest[0]-60))
     result=dict(version='playbook-v2',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
@@ -216,5 +181,4 @@ def scan(rows,now):
         t=p['trigger']; side=1 if p['side']=='UP' else -1
         ref=result['resistance'] if side==1 else result['support']
         t['next_reference']=ref if (ref-t['price'])*side>0 and (ref-result['price'])*side>0 else None
-        timing_details(p,b,rows,now)
     return result
