@@ -215,12 +215,15 @@ def monitor():
                     with app.app_context():
                         response=api()
                         d=response.get_json() if not isinstance(response,tuple) else {}
-                    if not d.get('market_open') or d.get('age_seconds',9999)>90:
-                        app.logger.warning('Push suppressed: market_open=%s age_seconds=%s (max 90)',d.get('market_open'),d.get('age_seconds'))
+                    quote_bar=d.get('bar_time')
+                    if not d.get('market_open') or quote_bar is None or not 0<=now-quote_bar or notification_session(quote_bar-1)!=session:
+                        app.logger.warning('Push suppressed: missing or out-of-session market timestamp')
                         time.sleep(60)
                         continue
                     bar=d.get('score_bar_time')
-                    available=bool(d.get('score_available') and bar is not None and 0<=now-bar<=390)
+                    # Evaluate score freshness relative to the supplied quote, not wall-clock time.
+                    # Delayed score observations are permitted for testing; observation() keeps its fresh-confirmation guard.
+                    available=bool(d.get('score_available') and bar is not None and 0<=quote_bar-bar<=390 and notification_session(bar-1)==session)
                     score=d.get('best_score'); pattern=d.get('best_pattern')
                     event=observation(d)
                     app.logger.warning('Push inputs: score=%s pattern=%s score_available=%s score_bar=%s age_seconds=%s news_blocked=%s confirmation_eligible=%s',score,pattern,available,bar,d.get('age_seconds'),d.get('news_detail',{}).get('blocked',True),bool(event))
@@ -255,7 +258,10 @@ def monitor():
                             if messages:
                                 app.logger.warning('Push attempt: events=%s count=%d score=%s',kind,len(messages),score)
                                 stamp=datetime.fromtimestamp(d['bar_time'],ET).strftime('%I:%M %p ET')
-                                send_push(json.loads(payload),' | '.join(messages)+f" | Bar {stamp} | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
+                                delayed=d.get('age_seconds',9999)>90
+                                prefix='TEST — DELAYED DATA | ' if delayed else ''
+                                delay=f" | {d['age_seconds']//60} min old; not a live signal" if delayed else ''
+                                send_push(json.loads(payload),prefix+' | '.join(messages)+f" | Bar {stamp}"+delay+" | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
                                 app.logger.warning('Push accepted by provider: events=%s count=%d',kind,len(messages))
                             with db() as c:
                                 c.execute('INSERT INTO playbook_alert_state_v2 VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation',(endpoint,session,int(armed),peak,last_bar,last_confirmation))
