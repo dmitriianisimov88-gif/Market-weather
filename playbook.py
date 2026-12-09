@@ -129,6 +129,12 @@ def recognition_time(b,pattern):
         recognized=b[i][0]+300
     return recognized
 
+def observed_close_confirmation(latest,formation_end,threshold,invalidation,side):
+    # The last completed candle itself establishes a close beyond the threshold.
+    # Missing intervening candles prevent timing a crossing, not observing this close.
+    return (latest[0]+60>=formation_end and (latest[4]-threshold)*side>=0
+            and (latest[4]-invalidation)*side>0)
+
 def displayed_confirmation_time(rows,pattern,recognized):
     # Display only; preserve the scanner's existing confirmation and alert rules.
     t=pattern['trigger']
@@ -140,7 +146,8 @@ def displayed_confirmation_time(rows,pattern,recognized):
         if cur[0]+60<recognized or cur[0]-prev[0]!=60: break
         if (cur[4]-t['price'])*side<0: break
         if (prev[4]-t['price'])*side<0: return cur[0]+60
-    return None
+    # Exact crossing unknown: report the timestamp of the observed qualifying close.
+    return rows[-1][0]+60 if rows[-1][0]+60>=recognized else None
 
 def current_levels(bars,price,prior_support,prior_resistance):
     # Display-only: confirmed five-minute swing lows/highs from available history.
@@ -188,15 +195,17 @@ def scan(rows,now):
         prior_confirmed=any(q['name']==p['name'] and q['side']==p['side'] and q['level']==level and q['confirmed'] for q in previous)
         if p['confirmed'] and not prior_confirmed and on_side:
             crossing=max(crossing or 0,last[0]+300)
-        active=bool(on_side and not invalidated and (p['confirmed'] or fresh))
-        p['one_minute_confirmation']=fresh and not invalidated
+        alert_active=bool(on_side and not invalidated and (p['confirmed'] or fresh))
+        observed=observed_close_confirmation(latest,last[0]+300,threshold,p['invalidation'],s)
+        active=bool(alert_active or observed)
+        p['one_minute_confirmation']=bool(observed and recent)
         direction='above' if s==1 else 'below'
         opposite='below' if s==1 else 'above'
-        p['trigger']=dict(price=threshold,level=level,condition=f'Completed 1m or 5m close at or {direction} {threshold:.2f}',invalidation_price=p['invalidation'],invalidation_condition=f'Completed close at or {opposite} {p["invalidation"]:.2f}',distance=round(max(0,(threshold-latest[4])*s),2),confirmed=active,invalidated=invalidated,confirmed_at=crossing if active else None,confirmation_new=bool(active and crossing and 0<=now-crossing<=90),direction='LONG' if s==1 else 'SHORT')
+        p['trigger']=dict(price=threshold,level=level,condition=f'Completed 1m or 5m close at or {direction} {threshold:.2f}',invalidation_price=p['invalidation'],invalidation_condition=f'Completed close at or {opposite} {p["invalidation"]:.2f}',distance=round(max(0,(threshold-latest[4])*s),2),confirmed=active,invalidated=invalidated,confirmed_at=crossing if active else None,confirmation_new=bool(alert_active and crossing and 0<=now-crossing<=90),direction='LONG' if s==1 else 'SHORT')
         p['trigger']['status']='INVALIDATED' if invalidated else 'CONFIRMED — VERIFY LIVE' if active else ('WAIT FOR RECONFIRMATION' if p['confirmed'] else ('WAIT FOR BREAKOUT' if s==1 else 'WAIT FOR BREAKDOWN'))
         p['volume_ratio']=rv
         p['volume_note']='Unavailable' if rv is None else 'Above recent median' if rv>=1.25 else 'Not elevated'
-        p['state']='Invalidated' if invalidated else 'Confirmed on 5m; trigger held' if active and p['confirmed'] else '1m confirmation; trigger held' if active else 'Trigger no longer held — wait for reconfirmation' if p['confirmed'] else 'Developing — wait for confirmation'
+        p['state']='Invalidated' if invalidated else 'Confirmed on 5m; trigger held' if active and p['confirmed'] else ('1m confirmation; trigger held' if fresh else 'Qualifying completed close observed; exact crossing may be unknown') if active else 'Trigger no longer held — wait for reconfirmation' if p['confirmed'] else 'Developing — wait for confirmation'
         p['alert_eligible']=bool(p['match']>=80 and (p['confirmed'] or fresh) and age<=90 and result['market_open'] and rv is not None and rv>=1.0 and False) # news unavailable: fail closed for actionable alerts
         p['observation_eligible']=bool(p['match']>70 and p['trigger']['confirmation_new'] and age<=90 and result['market_open'])
     if scored:
