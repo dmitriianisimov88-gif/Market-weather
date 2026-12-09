@@ -142,6 +142,20 @@ def displayed_confirmation_time(rows,pattern,recognized):
         if (prev[4]-t['price'])*side<0: return cur[0]+60
     return None
 
+def current_levels(bars,price,prior_support,prior_resistance):
+    # Display-only: confirmed five-minute swing lows/highs from available history.
+    # Previously broken range boundaries can become opposite-side references.
+    lows=[]; highs=[]
+    for i in range(2,len(bars)-2):
+        window=bars[i-2:i+3]
+        if not continuous(window,300): continue
+        low,high=bars[i][3],bars[i][2]
+        if low<=min(x[3] for x in window) and low<bars[i-1][3]: lows.append(low)
+        if high>=max(x[2] for x in window) and high>bars[i-1][2]: highs.append(high)
+    supports=[x for x in lows+[prior_support,prior_resistance] if x<price]
+    resistances=[x for x in highs+[prior_support,prior_resistance] if x>price]
+    return max(supports,default=None),min(resistances,default=None)
+
 def scan(rows,now):
     b=aggregate(rows,now); latest=rows[-1]; age=max(0,int(now-latest[0]-60))
     result=dict(version='playbook-v2',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
@@ -206,9 +220,10 @@ def scan(rows,now):
             p['historical_hits']=sum(sample)
             p['historical_direction_rate']=round(100*sum(sample)/len(sample)) if len(sample)>=20 else None
     result['status']='Pattern match found' if patterns else 'No recognizable pattern above 55% match'
-    result['support']=min(x[3] for x in b[-21:-1]);result['resistance']=max(x[2] for x in b[-21:-1])
+    prior_support=min(x[3] for x in b[-21:-1]);prior_resistance=max(x[2] for x in b[-21:-1])
+    result['support'],result['resistance']=current_levels(b,result['price'],prior_support,prior_resistance)
     for p in result['patterns']:
         t=p['trigger']; side=1 if p['side']=='UP' else -1
-        ref=result['resistance'] if side==1 else result['support']
+        ref=prior_resistance if side==1 else prior_support
         t['next_reference']=ref if (ref-t['price'])*side>0 and (ref-result['price'])*side>0 else None
     return result
