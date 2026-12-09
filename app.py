@@ -121,7 +121,7 @@ def db():
    with c:
     c.execute('CREATE TABLE IF NOT EXISTS subscriptions (endpoint TEXT PRIMARY KEY, payload TEXT, last REAL DEFAULT 0, bias TEXT DEFAULT "", score_seen INTEGER, score_bar INTEGER)')
     # Existing installs may have the earlier schema.
-    for name in ('score_seen','score_bar'):
+    for name in ('score_seen','score_bar','test_mode'):
      if name not in {r[1] for r in c.execute('PRAGMA table_info(subscriptions)')}:
       try: c.execute('ALTER TABLE subscriptions ADD COLUMN '+name+' INTEGER')
       except sqlite3.OperationalError:
@@ -163,6 +163,19 @@ def test_push():
  except Exception:
   app.logger.exception('Test push failed')
   return jsonify(error='Push provider rejected delivery'),502
+@app.post('/push/test-mode')
+def set_test_mode():
+    data=request.get_json(silent=True) or {}
+    s=data.get('subscription') or {}
+    enabled=data.get('enabled')
+    if not public or not allowed(s) or not isinstance(enabled,bool):
+        return jsonify(error='Invalid test mode request'),400
+    with db() as c:
+        row=c.execute('SELECT payload FROM subscriptions WHERE endpoint=?',(s['endpoint'],)).fetchone()
+        if not row or json.loads(row[0])['keys']!=s['keys']:
+            return jsonify(error='Subscribe first'),404
+        c.execute('UPDATE subscriptions SET test_mode=? WHERE endpoint=?',(int(enabled),s['endpoint']))
+    return jsonify(ok=True,enabled=enabled)
 @app.post('/push/unsubscribe')
 def unsubscribe():
  s=request.get_json(silent=True) or {}
@@ -198,6 +211,55 @@ def score_transition(score,available,armed,peak):
 def notification_session(now):
     d=datetime.fromtimestamp(now,ET)
     return d.date().isoformat() if d.weekday()<5 and 570<=d.hour*60+d.minute<960 else None
+def test_observations(d,now,session,rows):
+    # Opt-in observations only. Never relax the normal live freshness gate.
+    bar=d.get('bar_time')
+    score_bar=d.get('score_bar_time')
+    age=d.get('age_seconds',9999)
+    if not d.get('market_open') or bar is None or not 0<=age<=1800 or notification_session(bar-1)!=session:
+        return
+    available=bool(d.get('score_available') and score_bar is not None and 0<=bar-score_bar<=300)
+    score=d.get('best_score') if available else None
+    name=d.get('best_pattern')
+    confirmations=[]
+    for p in d.get('patterns',[]):
+        t=p.get('trigger') or {}
+        ct=t.get('observed_confirmed_at')
+        if t.get('confirmed') and ct is not None and 0<=bar-ct<=90:
+            ident=f"{p['name']}:{p['side']}:{t['price']}:{ct}"
+            confirmations.append((ident,p,t,ct))
+    for endpoint,payload,test_mode in rows:
+        if not test_mode: continue
+        with db() as c:
+            c.execute('CREATE TABLE IF NOT EXISTS playbook_test_state (endpoint TEXT PRIMARY KEY, session TEXT, last_score INTEGER, score_bar INTEGER, confirmation TEXT)')
+            prior=c.execute('SELECT session,last_score,score_bar,confirmation FROM playbook_test_state WHERE endpoint=?',(endpoint,)).fetchone()
+        old,last_bar,last_confirmation=(prior[1],prior[2],prior[3]) if prior and prior[0]==session else (None,None,None)
+        seen=set((last_confirmation or '').split('|'))-{''}
+        messages=[]
+        if available and (last_bar is None or score_bar>last_bar):
+            for threshold in (70,90):
+                if score is not None and score>=threshold and (old is None or old<threshold):
+                    messages.append(f"{name} {score}% match crossed {threshold}%")
+            old,last_bar=score,score_bar
+        for ident,p,t,ct in confirmations:
+            if ident not in seen:
+                when=datetime.fromtimestamp(ct,ET).strftime('%I:%M %p ET')
+                messages.append(f"Confirmation observed: {p['name']} {p['match']}% {t['direction']} at {when}")
+                seen.add(ident)
+        try:
+            if messages:
+                stamp=datetime.fromtimestamp(bar,ET).strftime('%I:%M %p ET')
+                freshness='DELAYED' if age>90 else 'TIMESTAMP RECENT; LIVE FEED UNVERIFIED'
+                send_push(json.loads(payload),f"TEST ONLY — {freshness} | "+' | '.join(messages)+f" | Bar {stamp}, {age//60}m old | NOT A TRADE",tag='mw-test-'+str(bar))
+            with db() as c:
+                c.execute('INSERT INTO playbook_test_state VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,last_score=excluded.last_score,score_bar=excluded.score_bar,confirmation=excluded.confirmation',(endpoint,session,old,last_bar,'|'.join(sorted(seen))))
+        except WebPushException as e:
+            app.logger.warning('Test observation push rejected: %s',e.response.status_code if e.response is not None else None)
+            if e.response is not None and e.response.status_code in (404,410):
+                with db() as c:
+                    c.execute('DELETE FROM subscriptions WHERE endpoint=?',(endpoint,))
+                    c.execute('DELETE FROM playbook_test_state WHERE endpoint=?',(endpoint,))
+        except Exception: app.logger.exception('Test observation error')
 def monitor():
     app.logger.warning('Pattern playbook trigger and similarity monitor started')
     while True:
@@ -207,7 +269,7 @@ def monitor():
             if public and session and regular_open(now):
                 with db() as c:
                     c.execute('CREATE TABLE IF NOT EXISTS playbook_alert_state_v2 (endpoint TEXT PRIMARY KEY, session TEXT, armed INTEGER, peak INTEGER, score_bar INTEGER, confirmation TEXT)')
-                    rows=c.execute('SELECT endpoint,payload FROM subscriptions').fetchall()
+                    rows=c.execute('SELECT endpoint,payload,test_mode FROM subscriptions').fetchall()
                 app.logger.warning('Push check: subscriptions=%d session=%s',len(rows),session)
                 if not rows:
                     app.logger.warning('Push suppressed: no registered subscriptions')
@@ -215,6 +277,8 @@ def monitor():
                     with app.app_context():
                         response=api()
                         d=response.get_json() if not isinstance(response,tuple) else {}
+                    test_observations(d,now,session,rows)
+                    rows=[(endpoint,payload) for endpoint,payload,test_mode in rows if not test_mode]
                     if not d.get('market_open') or d.get('age_seconds',9999)>90:
                         app.logger.warning('Push suppressed: market_open=%s age_seconds=%s (max 90)',d.get('market_open'),d.get('age_seconds'))
                         time.sleep(60)
