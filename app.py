@@ -10,7 +10,7 @@ from flask import Flask, jsonify, Response
 from playbook import scan, regular_open
 
 app=Flask(__name__)
-from nt8_ingest import nt8
+from nt8_ingest import nt8, enabled as nt8_enabled, live_rows
 app.register_blueprint(nt8)
 ET=ZoneInfo('America/New_York')
 data_lock=Lock()
@@ -21,6 +21,7 @@ news_cache=None
 news_at=0
 def get_rows(now):
     global cached_rows,cached_at
+    if nt8_enabled(): return live_rows(now)
     with data_lock:
         if cached_rows is not None and now-cached_at<35: return cached_rows
         req=urllib.request.Request('https://query1.finance.yahoo.com/v8/finance/chart/ES%3DF?interval=1m&range=2d',headers={'User-Agent':'Mozilla/5.0'})
@@ -73,6 +74,7 @@ def api():
     try:
         now=time.time()
         d=scan(get_rows(now),now)
+        if nt8_enabled(): d['feed']='NT8 completed ES candles'
         d['news_detail']=news_watch(now)
         return jsonify(d)
     except Exception:
@@ -227,7 +229,7 @@ def monitor():
                     bar=d.get('score_bar_time')
                     # Evaluate score freshness relative to the supplied quote, not wall-clock time.
                     # Delayed score observations are permitted for testing; observation() keeps its fresh-confirmation guard.
-                    available=bool(d.get('score_available') and bar is not None and 0<=quote_bar-bar<=390 and notification_session(bar-1)==session)
+                    available=bool((not nt8_enabled() or d.get('age_seconds',9999)<=90) and d.get('score_available') and bar is not None and 0<=quote_bar-bar<=390 and notification_session(bar-1)==session)
                     score=d.get('best_score'); pattern=d.get('best_pattern')
                     event=observation(d)
                     app.logger.warning('Push inputs: score=%s pattern=%s score_available=%s score_bar=%s age_seconds=%s news_blocked=%s confirmation_eligible=%s',score,pattern,available,bar,d.get('age_seconds'),d.get('news_detail',{}).get('blocked',True),bool(event))
@@ -270,7 +272,7 @@ def monitor():
                                 delayed=d.get('age_seconds',9999)>90
                                 prefix='TEST — DELAYED DATA | ' if delayed else ''
                                 delay=f" | {d['age_seconds']//60} min old; not a live signal" if delayed else ''
-                                send_push(json.loads(payload),prefix+' | '.join(messages)+f" | Bar {stamp}"+delay+" | Yahoo timing unverified; verify NT8.",tag='mw-playbook-'+str(d['bar_time']))
+                                send_push(json.loads(payload),prefix+' | '.join(messages)+f" | Bar {stamp}"+delay+(" | NT8 completed candles" if nt8_enabled() else " | Yahoo timing unverified; verify NT8."),tag='mw-playbook-'+str(d['bar_time']))
                                 app.logger.warning('Push accepted by provider: events=%s count=%d',kind,len(messages))
                             with db() as c:
                                 c.execute('INSERT INTO playbook_alert_state_v2(endpoint,session,armed,peak,score_bar,confirmation,high_armed) VALUES(?,?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,armed=excluded.armed,peak=excluded.peak,score_bar=excluded.score_bar,confirmation=excluded.confirmation,high_armed=excluded.high_armed',(endpoint,session,int(armed),peak,last_bar,last_confirmation,int(high_armed)))
