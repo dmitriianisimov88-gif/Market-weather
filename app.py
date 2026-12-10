@@ -10,6 +10,8 @@ from flask import Flask, jsonify, Response
 from playbook import scan, regular_open
 
 app=Flask(__name__)
+from nt8_ingest import nt8
+app.register_blueprint(nt8)
 ET=ZoneInfo('America/New_York')
 data_lock=Lock()
 cached_rows=None
