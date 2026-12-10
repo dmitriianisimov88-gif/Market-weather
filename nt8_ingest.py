@@ -1,51 +1,46 @@
-"""Synthetic-only receiver; never feeds production signals."""
-import os
-import time
-import math
-import hmac
-import re
+import os,time,math,hmac,re
 from threading import Lock
-from flask import Blueprint, request, jsonify
-
-nt8 = Blueprint("nt8", __name__)
-_lock = Lock()
-_latest = None
-
+from flask import Blueprint,request,jsonify
+nt8=Blueprint("nt8",__name__)
+lock=Lock()
+rows={}
+symbol=None
+received=0
+def enabled():
+    return os.getenv("MW_NT8_LIVE","")=="1"
 def authorized():
-    key = os.environ.get("MW_NT8_KEY", "")
-    supplied = request.headers.get("Authorization", "")
-    return bool(key) and hmac.compare_digest(supplied.encode(), ("Bearer " + key).encode())
-
+    key=os.getenv("MW_NT8_KEY","")
+    return bool(key) and hmac.compare_digest(request.headers.get("Authorization","").encode(),("Bearer "+key).encode())
 @nt8.post("/api/nt8/ingest")
 def ingest():
-    global _latest
-    if not authorized():
-        return jsonify(error="Unauthorized"), 401
-    if request.content_length is None or request.content_length > 65536:
-        return jsonify(error="Invalid body size"), 413
-    d = request.get_json(silent=True)
-    if not isinstance(d, dict) or d.get("synthetic") is not True:
-        return jsonify(error="Synthetic test data only"), 400
-    instrument = d.get("instrument")
-    if not isinstance(instrument, str) or not re.fullmatch(r"ES \d{2}-\d{2}", instrument):
-        return jsonify(error="Invalid instrument"), 400
-    stamp, price = d.get("timestamp"), d.get("price")
-    now = time.time()
-    def number(x):
-        return type(x) in (int, float) and abs(x) < 1e12 and math.isfinite(x)
-    if not number(stamp) or not number(price) or price <= 0 or not now-30 <= stamp <= now+5:
-        return jsonify(error="Invalid or stale quote"), 400
-    with _lock:
-        if _latest and stamp <= _latest["timestamp"]:
-            return jsonify(error="Out of order"), 409
-        _latest = dict(instrument=instrument, timestamp=stamp, price=price, received_at=now, synthetic=True)
-    return jsonify(ok=True, synthetic=True, received_at=now)
-
+    global symbol,received
+    if not authorized(): return jsonify(error="Unauthorized"),401
+    if not enabled(): return jsonify(error="Live feed disabled"),503
+    if request.content_length is None or request.content_length>262144: return jsonify(error="Invalid size"),413
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): return jsonify(error="Invalid body"),400
+    s=d.get("instrument")
+    batch=d.get("bars")
+    if not isinstance(s,str) or not re.fullmatch(r"ES \d{2}-\d{2}",s) or not isinstance(batch,list) or not 1<=len(batch)<=1000: return jsonify(error="Invalid batch"),400
+    now=time.time()
+    clean={}
+    for b in batch:
+        if not isinstance(b,list) or len(b)!=6 or any(type(x) not in (int,float) or abs(x)>1e12 or not math.isfinite(x) for x in b): return jsonify(error="Invalid candle"),400
+        t,o,h,l,c,v=b
+        if t%60 or t+60>now+2 or t<now-7*86400 or l<=0 or l>min(o,c) or h<max(o,c) or v<0: return jsonify(error="Invalid values"),400
+        clean[int(t)]=b
+    with lock:
+        if symbol!=s: rows.clear();symbol=s
+        rows.update(clean)
+        for t in sorted(rows)[:-1000]: del rows[t]
+        received=now
+    return jsonify(ok=True)
+def live_rows(now):
+    with lock:
+        if not rows or now-received>90 or now-max(rows)-60>90: raise ValueError("NT8 feed offline or stale")
+        return sorted(rows.values())
 @nt8.get("/api/nt8/status")
 def status():
-    if not authorized():
-        return jsonify(error="Unauthorized"), 401
-    with _lock:
-        latest = dict(_latest) if _latest else None
-    age = time.time()-latest["timestamp"] if latest else None
-    return jsonify(online=age is not None and -5 <= age <= 15, age_seconds=age, latest=latest, synthetic=True)
+    if not authorized(): return jsonify(error="Unauthorized"),401
+    try: data=live_rows(time.time()); return jsonify(online=enabled(),instrument=symbol,bars=len(data),last_bar=data[-1][0]+60)
+    except ValueError: return jsonify(online=False,enabled=enabled())
