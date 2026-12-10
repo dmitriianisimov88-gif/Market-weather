@@ -197,7 +197,7 @@ def score_transition(score,available,armed,peak):
     return False,None,None
 def notification_session(now):
     d=datetime.fromtimestamp(now,ET)
-    return d.date().isoformat() if d.weekday()<5 and 570<=d.hour*60+d.minute<960 else None
+    return d.date().isoformat() if d.weekday()<5 and 420<=d.hour*60+d.minute<960 else None
 def monitor():
     app.logger.warning('Pattern playbook trigger and similarity monitor started')
     while True:
