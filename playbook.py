@@ -46,7 +46,11 @@ def sample_candles(name,side):
     return a if side==1 else [[10-o,10-l,10-h,10-c] for o,h,l,c in a]
 def evaluate(bars,min_match=55):
     if len(bars)<24 or not continuous(bars[-24:],300): return []
-    raw=bars[-30:]; a=max(.25,median(x[2]-x[3] for x in raw[-20:-1])); out=[]
+    raw=bars[-30:]
+    for i in range(len(raw)-1,0,-1):
+        if raw[i][0]-raw[i-1][0]!=300:
+            raw=raw[i:];break
+    a=max(.25,median(x[2]-x[3] for x in raw[-20:-1])); out=[]
     def add(name,s,features,start,level,confirmed,source,scenario,invalidation=None):
         if any(w<=0 for _,w,_ in features): return
         match=round(100*sum(w*clip(v) for _,w,v in features)/sum(w for _,w,v in features))
@@ -168,8 +172,13 @@ def scan(rows,now):
     result=dict(version='playbook-v2',price=latest[4],bar_time=latest[0]+60,age_seconds=age,
         market_open=regular_open(now),feed='Yahoo ES=F; delay not guaranteed',news='Not connected — check economic calendar',
         bars=b[-48:],one_minute=rows[-30:],patterns=[],probability_status='Uncalibrated; match is not a win probability')
-    if not b or len(b)<24 or not continuous(b[-24:],300):
-        result['status']='Waiting for 24 continuous completed five-minute candles';return result
+    expected_end=((latest[0]+60)//300)*300
+    present={int(x[0]) for x in rows}
+    missing=sum(t not in present for t in range(expected_end-7200,expected_end,60))
+    result['missing_minutes']=missing
+    result['score_available']=False
+    if missing or not b or len(b)<24 or not continuous(b[-24:],300) or b[-1][0]+300!=expected_end:
+        result['status']=f'Insufficient continuous history: {missing} missing 1-minute candles in the last 24 completed five-minute intervals. Awaiting historical backfill.';return result
     scored=evaluate(b,min_match=0)
     result['best_score']=scored[0]['match'] if scored else None
     result['best_pattern']=scored[0]['name'] if scored else None
