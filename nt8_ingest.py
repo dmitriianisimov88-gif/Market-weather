@@ -48,12 +48,24 @@ def ingest():
         db.execute("BEGIN IMMEDIATE")
         prior=db.execute("SELECT symbol,received,bars FROM feed WHERE id=1").fetchone()
         rows={int(b[0]):b for b in json.loads(prior[2])} if prior and prior[0]==s else {}
-        if len(rows)<120 and len(clean)<=3:
-            current_app.logger.warning("NT8 requesting history: cached=%d",len(rows))
-            return jsonify(error="History required; resend warmup batch"),409
+        previous_last=max(rows,default=0)
         rows.update(clean)
+        # Require a complete two-hour window ending at the latest completed 5m boundary.
+        # Store fresh prices even when requesting history so chart freshness stays honest.
+        boundary=(last_bar//300)*300
+        missing=sum(t not in rows for t in range(boundary-7200,boundary,60))
+        # Retry on a newly detected gap, cold start, or each new 5m boundary.
+        # Accept a full batch even if the upstream history is incomplete; never fabricate bars.
+        request_history=(len(batch)<=3 and missing>0 and
+                         (not previous_last or min(clean)>previous_last+60 or
+                          last_bar%300==0 or len(rows)<120))
         data=[rows[t] for t in sorted(rows)[-1000:]]
         db.execute("INSERT INTO feed(id,symbol,received,bars) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET symbol=excluded.symbol,received=excluded.received,bars=excluded.bars",(s,now,json.dumps(data,separators=(",",":"))))
+    if request_history:
+        current_app.logger.warning("NT8 requesting history: missing=%d of 120 completed minutes",missing)
+        return jsonify(error="History gap; resend warmup batch",missing_minutes=missing),409
+    if len(batch)>3:
+        current_app.logger.warning("NT8 history batch: bars=%d missing=%d of 120 completed minutes",len(clean),missing)
     return jsonify(ok=True)
 def live_snapshot(now):
     with buffer_db() as db:
