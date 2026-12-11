@@ -20,6 +20,11 @@ def ingest():
     d=request.get_json(silent=True)
     if not isinstance(d,dict): return jsonify(error="Invalid body"),400
     s=d.get("instrument")
+    if isinstance(s,str):
+        m=re.fullmatch(r"ES (JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})",s)
+        if m:
+            month="JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split().index(m.group(1))+1
+            s=f"ES {month:02d}-{m.group(2)}"
     batch=d.get("bars")
     if not isinstance(s,str) or not re.fullmatch(r"ES \d{2}-\d{2}",s) or not isinstance(batch,list) or not 1<=len(batch)<=1000: return jsonify(error="Invalid batch"),400
     now=time.time()
