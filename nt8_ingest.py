@@ -1,11 +1,17 @@
-import os,time,math,hmac,re
-from threading import Lock
+import os,time,math,hmac,re,sqlite3,json
+from contextlib import contextmanager
 from flask import Blueprint,request,jsonify,current_app
 nt8=Blueprint("nt8",__name__)
-lock=Lock()
-rows={}
-symbol=None
-received=0
+DB=os.environ.get("MW_NT8_DB","/tmp/market-weather-nt8.sqlite")
+@contextmanager
+def buffer_db():
+    db=sqlite3.connect(DB,timeout=5)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS feed (id INTEGER PRIMARY KEY CHECK(id=1), symbol TEXT NOT NULL, received REAL NOT NULL, bars TEXT NOT NULL)")
+            yield db
+    finally:
+        db.close()
 def enabled():
     return os.getenv("MW_NT8_LIVE","")=="1"
 def authorized():
@@ -13,7 +19,6 @@ def authorized():
     return bool(key) and hmac.compare_digest(request.headers.get("Authorization","").encode(),("Bearer "+key).encode())
 @nt8.post("/api/nt8/ingest")
 def ingest():
-    global symbol,received
     if not authorized(): return jsonify(error="Unauthorized"),401
     if not enabled(): return jsonify(error="Live feed disabled"),503
     if request.content_length is None or request.content_length>262144: return jsonify(error="Invalid size"),413
@@ -39,26 +44,35 @@ def ingest():
     if age>90:
         current_app.logger.warning("NT8 rejected stale upload: instrument=%s last_bar=%s server_time=%s age_seconds=%.1f",s,last_bar,int(now),age)
         return jsonify(error="Stale candle timestamps; check NT8 and Windows time zones",last_bar=last_bar,server_time=int(now),age_seconds=round(age,1)),409
-    with lock:
-        if symbol!=s: rows.clear();symbol=s
+    with buffer_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        prior=db.execute("SELECT symbol,received,bars FROM feed WHERE id=1").fetchone()
+        rows={int(b[0]):b for b in json.loads(prior[2])} if prior and prior[0]==s else {}
         if len(rows)<120 and len(clean)<=3:
-            current_app.logger.warning("NT8 requesting history after restart: cached=%d",len(rows))
+            current_app.logger.warning("NT8 requesting history: cached=%d",len(rows))
             return jsonify(error="History required; resend warmup batch"),409
         rows.update(clean)
-        for t in sorted(rows)[:-1000]: del rows[t]
-        received=now
-        current_app.logger.info("NT8 accepted: instrument=%s bars=%d last_bar=%s age_seconds=%.1f",s,len(rows),last_bar,age)
+        data=[rows[t] for t in sorted(rows)[-1000:]]
+        db.execute("INSERT INTO feed(id,symbol,received,bars) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET symbol=excluded.symbol,received=excluded.received,bars=excluded.bars",(s,now,json.dumps(data,separators=(",",":"))))
     return jsonify(ok=True)
+def live_snapshot(now):
+    with buffer_db() as db:
+        prior=db.execute("SELECT symbol,received,bars FROM feed WHERE id=1").fetchone()
+    if not prior: raise ValueError("NT8 feed empty; waiting for history")
+    symbol,received,payload=prior
+    rows=json.loads(payload)
+    if not rows: raise ValueError("NT8 feed empty")
+    receive_age=now-received
+    candle_age=now-rows[-1][0]-60
+    if receive_age>90 or candle_age>90 or candle_age<0:
+        raise ValueError(f"NT8 feed offline or stale: receive_age={receive_age:.1f}s candle_age={candle_age:.1f}s")
+    return symbol,rows
 def live_rows(now):
-    with lock:
-        if not rows: raise ValueError("NT8 feed empty; waiting for history")
-        receive_age=now-received
-        candle_age=now-max(rows)-60
-        if receive_age>90 or candle_age>90 or candle_age<0:
-            raise ValueError(f"NT8 feed offline or stale: receive_age={receive_age:.1f}s candle_age={candle_age:.1f}s")
-        return sorted(rows.values())
+    return live_snapshot(now)[1]
 @nt8.get("/api/nt8/status")
 def status():
     if not authorized(): return jsonify(error="Unauthorized"),401
-    try: data=live_rows(time.time()); return jsonify(online=enabled(),instrument=symbol,bars=len(data),last_bar=data[-1][0]+60)
+    try:
+        symbol,data=live_snapshot(time.time())
+        return jsonify(online=enabled(),instrument=symbol,bars=len(data),last_bar=data[-1][0]+60)
     except ValueError: return jsonify(online=False,enabled=enabled())
