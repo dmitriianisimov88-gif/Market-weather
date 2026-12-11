@@ -1,6 +1,6 @@
 import os,time,math,hmac,re
 from threading import Lock
-from flask import Blueprint,request,jsonify
+from flask import Blueprint,request,jsonify,current_app
 nt8=Blueprint("nt8",__name__)
 lock=Lock()
 rows={}
@@ -34,15 +34,28 @@ def ingest():
         t,o,h,l,c,v=b
         if t%60 or t+60>now+2 or t<now-7*86400 or l<=0 or l>min(o,c) or h<max(o,c) or v<0: return jsonify(error="Invalid values"),400
         clean[int(t)]=b
+    last_bar=max(clean)+60
+    age=now-last_bar
+    if age>90:
+        current_app.logger.warning("NT8 rejected stale upload: instrument=%s last_bar=%s server_time=%s age_seconds=%.1f",s,last_bar,int(now),age)
+        return jsonify(error="Stale candle timestamps; check NT8 and Windows time zones",last_bar=last_bar,server_time=int(now),age_seconds=round(age,1)),409
     with lock:
         if symbol!=s: rows.clear();symbol=s
+        if len(rows)<120 and len(clean)<=3:
+            current_app.logger.warning("NT8 requesting history after restart: cached=%d",len(rows))
+            return jsonify(error="History required; resend warmup batch"),409
         rows.update(clean)
         for t in sorted(rows)[:-1000]: del rows[t]
         received=now
+        current_app.logger.info("NT8 accepted: instrument=%s bars=%d last_bar=%s age_seconds=%.1f",s,len(rows),last_bar,age)
     return jsonify(ok=True)
 def live_rows(now):
     with lock:
-        if not rows or now-received>90 or now-max(rows)-60>90: raise ValueError("NT8 feed offline or stale")
+        if not rows: raise ValueError("NT8 feed empty; waiting for history")
+        receive_age=now-received
+        candle_age=now-max(rows)-60
+        if receive_age>90 or candle_age>90 or candle_age<0:
+            raise ValueError(f"NT8 feed offline or stale: receive_age={receive_age:.1f}s candle_age={candle_age:.1f}s")
         return sorted(rows.values())
 @nt8.get("/api/nt8/status")
 def status():
